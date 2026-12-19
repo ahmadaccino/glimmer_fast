@@ -9,12 +9,15 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "glimmer_format.hpp"
 #include "layer_schedule.hpp"
 #include "rope_layout.hpp"
 #include "sam_lookup.hpp"
 #include "gguf_loader.hpp"
+#include "exl3_loader.hpp"
 
 using namespace glimmer;
 
@@ -372,6 +375,222 @@ static void test_target_gguf_real() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// EXL3 host tests (JSON, codebook, trellis layout, Hadamard, safetensors dir)
+// ---------------------------------------------------------------------------
+static void exl3_pack_bits(std::vector<uint32_t>& words, int& bitpos, uint32_t v, int nb) {
+    for (int b = nb - 1; b >= 0; --b) {
+        if ((v >> b) & 1u) words[(size_t)(bitpos >> 5)] |= 1u << (31 - (bitpos & 31));
+        ++bitpos;
+    }
+}
+
+static void test_exl3_format() {
+    using namespace glimmer::exl3;
+    // mul1 procedural codebook: expected fp16 bit patterns (exact half FMA)
+    const uint16_t expect[8] = {0xc2e8, 0x3921, 0xb72d, 0x3239, 0xbb29, 0xb409, 0xbd5e, 0xb997};
+    for (int i = 0; i < 8; ++i)
+        CHECK_MSG(mul1_decode_half_bits((uint16_t)i) == expect[i],
+                  "mul1 codebook mismatch at idx " + std::to_string(i));
+    CHECK(mul1_decode_half_bits(15) == 0x3bba);
+    CHECK(mul1_decode_half_bits(31) == 0x3ac1);
+    CHECK(mul1_decode_half_bits(63) == 0xbc87);
+    CHECK(std::fabs(half_to_float_host(0x3c00) - 1.0f) < 1e-6f);
+    CHECK(std::fabs(half_to_float_host(0xc000) + 2.0f) < 1e-6f);
+    CHECK(float_to_half_bits_host(1.0f) == 0x3c00);
+    CHECK(float_to_half_bits_host(-2.0f) == 0xc000);
+    CHECK(half_to_float_host(float_to_half_bits_host(0.1f)) == half_to_float_host(0x2e66));
+
+    // Tensor-core tile permutation is a bijection over the 16x16 tile
+    bool seen[256] = {};
+    for (int p = 0; p < 256; ++p) {
+        int r = 0, c = 0;
+        trellis_stream_pos_to_rc(p, r, c);
+        CHECK(r >= 0 && r < 16 && c >= 0 && c < 16);
+        const int flat = r * 16 + c;
+        CHECK(!seen[flat]);
+        seen[flat] = true;
+    }
+
+    // Synthetic trellis tiles for all three decode modes: pack canonical
+    // MSB-first stream, decode, compare against mul1 codebook values.
+    for (int mode = 0; mode < 3; ++mode) {
+        const int words_u32 = trellis_tile_words_u32(mode);
+        std::vector<uint32_t> stream((size_t)words_u32, 0u);
+        std::vector<uint16_t> ids(256);
+        int bitpos = 0, total_bits = 0;
+        std::vector<int> bits;
+        for (int p = 0; p < 256; ++p) {
+            const int nb = trellis_value_bits(mode, p);
+            const int maxv = (1 << nb) - 1;
+            ids[(size_t)p] = (uint16_t)((p * 7 + 3) % (maxv + 1));
+            exl3_pack_bits(stream, bitpos, ids[(size_t)p], nb);
+            for (int b = nb - 1; b >= 0; --b) bits.push_back((ids[(size_t)p] >> b) & 1);
+            total_bits += nb;
+        }
+        CHECK(bitpos == total_bits);
+        if (mode == 0) { CHECK(total_bits == 640); CHECK(words_u32 == 20); }
+        else if (mode == 1) { CHECK(total_bits == 768); CHECK(words_u32 == 24); }
+        else { CHECK(total_bits == 1536); CHECK(words_u32 == 48); }
+        // Reference 16-bit sliding windows (ending at each position's bits,
+        // wrapping around the tile ring), independent of the loader helper.
+        auto ref_window = [&](int end) -> uint16_t {
+            uint16_t v = 0;
+            for (int i = 0; i < 16; ++i) {
+                int pos = (end - 16 + i) % total_bits;
+                if (pos < 0) pos += total_bits;
+                v = (uint16_t)((v << 1) | bits[(size_t)pos]);
+            }
+            return v;
+        };
+        std::vector<int> ends(256);
+        int acc = 0;
+        for (int p = 0; p < 256; ++p) {
+            acc += trellis_value_bits(mode, p);
+            ends[(size_t)p] = acc;
+            const float got = trellis_decode_value_host(stream.data(), mode, p);
+            const float want = mul1_decode_float(ref_window(acc));
+            CHECK(got == want);
+        }
+        float w[16][16];
+        trellis_tile_to_weights_host(stream.data(), mode, w);
+        CHECK(w[0][0] == mul1_decode_float(ref_window(ends[0])));
+        CHECK(w[1][0] == mul1_decode_float(ref_window(ends[1])));
+        CHECK(w[8][0] == mul1_decode_float(ref_window(ends[2])));
+        CHECK(w[9][0] == mul1_decode_float(ref_window(ends[3])));
+        CHECK(w[0][8] == mul1_decode_float(ref_window(ends[4])));
+        CHECK(w[2][0] == mul1_decode_float(ref_window(ends[8])));
+        CHECK(std::isfinite(w[15][15]));
+        const int w16 = (mode == 0) ? 40 : ((mode == 1) ? 48 : 96);
+        CHECK(bits_mode_from_words16(w16) == mode);
+    }
+
+    // Hadamard H_128: H^2 = 128 I
+    float h[128];
+    for (int i = 0; i < 128; ++i) h[i] = 0.0f;
+    h[0] = 1.0f;
+    hadamard128_host(h);
+    for (int i = 0; i < 128; ++i) CHECK(std::fabs(h[i] - 1.0f) < 1e-6f);
+    for (int i = 0; i < 128; ++i) h[i] = (float)(i % 7) - 2.0f;
+    std::vector<float> orig(h, h + 128);
+    hadamard128_host(h);
+    hadamard128_host(h);
+    for (int i = 0; i < 128; ++i)
+        CHECK(std::fabs(h[i] - 128.0f * orig[(size_t)i]) < 1e-3f);
+
+    // Minimal JSON parser
+    JsonValue jv;
+    std::string jerr;
+    CHECK(parse_json("{\"a\": 1, \"b\": [2, 3.5, \"x\\n\"], \"c\": false}", jv, jerr));
+    CHECK(jv.type == JsonValue::J_OBJ);
+    CHECK(jv.get("a") && jv.get("a")->as_int() == 1);
+    CHECK(jv.get("b") && jv.get("b")->type == JsonValue::J_ARR && jv.get("b")->arr.size() == 3);
+    CHECK(jv.get("b") && jv.get("b")->arr[2].as_str() == "x\n");
+    CHECK(jv.get("c") && jv.get("c")->type == JsonValue::J_BOOL && !jv.get("c")->as_bool());
+
+    // Synthetic safetensors directory: header parse + offsets + read + validation failure
+    const std::string dir = "/tmp/glimmer_exl3_test_" + std::to_string((long)getpid());
+    const bool made = (mkdir(dir.c_str(), 0700) == 0);
+    CHECK(made);
+    if (made) {
+        std::vector<uint8_t> t1(8), t2(8);
+        for (int i = 0; i < 4; ++i) {
+            const uint16_t u = float_to_half_bits_host((float)i + 0.5f);
+            std::memcpy(&t1[(size_t)i * 2], &u, 2);
+        }
+        for (int i = 0; i < 4; ++i) {
+            const int16_t v = (int16_t)(100 + i);
+            std::memcpy(&t2[(size_t)i * 2], &v, 2);
+        }
+        const std::string hdr =
+            "{\"x.weight\":{\"dtype\":\"BF16\",\"shape\":[4],\"data_offsets\":[0,8]},"
+            "\"y.trellis\":{\"dtype\":\"I16\",\"shape\":[2,2],\"data_offsets\":[8,16]}}";
+        std::string sf;
+        const uint64_t hl = hdr.size();
+        for (int i = 0; i < 8; ++i) sf.push_back((char)((hl >> (8 * i)) & 0xFF));
+        sf += hdr;
+        sf.append((const char*)t1.data(), t1.size());
+        sf.append((const char*)t2.data(), t2.size());
+        const std::string sp = dir + "/model.safetensors";
+        {
+            std::ofstream ofs(sp, std::ios::binary);
+            ofs.write(sf.data(), (std::streamsize)sf.size());
+        }
+        {
+            std::ofstream ofs(dir + "/config.json");
+            ofs << "{\"architectures\":[\"MuseGlimmerForConditionalGeneration\"]}";
+        }
+        SafetensorsModel sm;
+        std::string err;
+        CHECK_MSG(sm.open_dir(dir, err), err);
+        CHECK(sm.tensors().size() == 2);
+        const TensorInfo* ti = sm.find("x.weight");
+        CHECK(ti && ti->dtype == "BF16" && ti->shape.size() == 1 && ti->shape[0] == 4);
+        CHECK(ti && sm.tensor_bytes(*ti) == 8);
+        uint8_t rb[8] = {};
+        CHECK_MSG(sm.read("x.weight", rb, err), err);
+        CHECK(std::memcmp(rb, t1.data(), 8) == 0);
+        uint8_t rb2[4] = {};
+        CHECK_MSG(sm.read_range("y.trellis", 4, 4, rb2, err), err);
+        CHECK(std::memcmp(rb2, t2.data() + 4, 4) == 0);
+        const TensorInfo* ty = sm.find("y.trellis");
+        CHECK(ty && ty->shape.size() == 2 && ty->shape[0] == 2 && ty->shape[1] == 2);
+        CHECK(sm.config_ok());
+        Exl3ModelInfo mi;
+        CHECK(!validate_muse_glimmer_exl3(sm, mi, err));
+        std::remove(sp.c_str());
+        std::remove((dir + "/config.json").c_str());
+        rmdir(dir.c_str());
+    }
+
+    // Optional real EXL3 model directory (set GLIMMER_EXL3_DIR, e.g. on 4090)
+    const char* env = std::getenv("GLIMMER_EXL3_DIR");
+    if (env && *env) {
+        std::printf("[host-test] EXL3 model dir: %s\n", env);
+        SafetensorsModel sm;
+        std::string err;
+        if (!sm.open_dir(env, err)) {
+            std::fprintf(stderr, "FAIL: open EXL3 dir: %s\n", err.c_str());
+            ++g_fail;
+        } else {
+            Exl3ModelInfo mi;
+            bool ok = validate_muse_glimmer_exl3(sm, mi, err);
+            CHECK_MSG(ok, err);
+            CHECK(mi.total_tensors > 3500);
+            CHECK(mi.num_layers == NUM_LAYERS);
+            CHECK(mi.layer_bits == 2.5 || mi.layer_bits == 3.0);
+            CHECK(mi.head_bits == 6.0);
+            auto check_tile = [&](const std::string& prefix, int expected_N, int mode) {
+                Exl3TensorSpec sp;
+                std::string e2;
+                if (!describe_exl3_tensor(sm, prefix, expected_N, sp, e2)) {
+                    std::fprintf(stderr, "FAIL: describe %s: %s\n", prefix.c_str(), e2.c_str());
+                    ++g_fail;
+                    return;
+                }
+                std::vector<uint8_t> raw((size_t)sp.words16 * 2);
+                if (!sm.read_range(prefix + ".trellis", 0, raw.size(), raw.data(), e2)) {
+                    std::fprintf(stderr, "FAIL: read tile %s: %s\n", prefix.c_str(), e2.c_str());
+                    ++g_fail;
+                    return;
+                }
+                float w[16][16];
+                trellis_tile_to_weights_host(reinterpret_cast<const uint32_t*>(raw.data()), mode, w);
+                double ss = 0.0;
+                for (int r = 0; r < 16; ++r)
+                    for (int c = 0; c < 16; ++c) {
+                        CHECK(std::isfinite(w[r][c]));
+                        CHECK(std::fabs(w[r][c]) <= 3.5f);
+                        ss += (double)w[r][c] * w[r][c];
+                    }
+                CHECK(ss > 1e-6);
+            };
+            check_tile("model.language_model.layers.0.self_attn.k_proj", KV_DIM, 0);
+            check_tile("lm_head", VOCAB_SIZE, 2);
+        }
+    }
+}
+
 int main() {
     std::printf("== glimmer_fast host tests ==\n");
     test_schedule();
@@ -379,6 +598,7 @@ int main() {
     test_sam_and_window();
     test_drafter_synthetic_gguf();
     test_target_gguf_real();
+    test_exl3_format();
     std::printf("== %d passed, %d failed ==\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

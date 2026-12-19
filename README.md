@@ -121,6 +121,8 @@ csrc/rope_layout.hpp        GGUF interleaved -> rotate-half row permutation + re
 csrc/sam_lookup.hpp         SAM lookup + wide-window trigger/plan policy
 csrc/ggml_iq_common.cuh     Copied GGML quant blocks + 13-type dot/dequant (from qwen4_fast)
 csrc/ggml_iq_tables.cuh     GGML IQ codebook tables (from qwen4_fast)
+csrc/exl3_loader.hpp        EXL3 safetensors/config loader + host codebook/tile helpers
+csrc/exl3_kernels.cuh       sm_89 EXL3 mma.m16n8k16 GEMM + Hadamard kernels
 csrc/quant_matvec.cuh       Quant MMVQ (B_TOK 1/8/16), dequant tile -> BF16, gathers
 csrc/kernels_glimmer.cuh    RMSNorm, QK norm+RoPE, target/drafter attention, convs,
                             top-16, selector, softcap argmax
@@ -256,15 +258,67 @@ Goal: faster speculative verify on 1× RTX 4090 while keeping **bit-identical**
 
 ### EXL3 (2.5–3.0 bpw)
 
-EXL3 weights **do exist** on Hugging Face, e.g.:
-- `Honkware/Muse-Glimmer-1.5-30B-exl3-2.5bpw` / `-3.0bpw` / `-3.5bpw` (base)
-- `Derpyhue/Muse-Glimmer-1.5-30B-Uncensored-exl3-2.5bpw-H6-SH` (uncensored, ~13.0 GB)
-- `IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored`, `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-3.0bpw`
+Implemented on branch `feat/phase2-exl3` (PR #3, targeting
+`feat/phase2-exl3-speedups`):
 
-They are ExLlamaV3 safetensors (trellis/EXL3 bit-packing + Hadamard rotation),
-not GGUF. **An EXL3 loader and native sm_89 EXL3 Tensor-Core kernels were NOT
-implemented in Phase 2** — that is a separate kernel/format project (ExLamaV3
-EXL3 GEMM format) and none of the EXL3 repos were downloaded or benchmarked.
+- **Loader (`csrc/exl3_loader.hpp`)**: pure C++17 `.safetensors` shard reader +
+  `config.json` validator for Muse-Glimmer-1.5-30B EXL3. Handles all 52
+  layers × 8 linears (`trellis`/`suh`/`svh`/`mul1` markers), BF16 embeddings
+  (`embed_tokens`), BF16 centered sandwich norms (`+1` folded at load), final
+  norm unshifted, weightless QK-norm (Q scaled `3.87`), and the 6 bpw padded
+  `lm_head` (`N=202048`, `Npad=202112`, Hadamard block padding).
+  - Trellis formats: 2.5 bpw fractional (`KA=2`, mask `0xAAAA`, 40 uint16/tile),
+    3.0 bpw integer (48 uint16/tile), 6.0 bpw integer (96 uint16/tile);
+    mul1 procedural codebook (`0x83DCD12D`, `0x1eee`/`0xc931` fp16 FMA).
+    Tensor-core 16×16 tile permutation and 16-bit sliding-window codebook
+    extraction match `turboderp-org/exllamav3` (MIT) exactly.
+  - Hadamard convention: `xh = (x * suh) @ H_128`, `y = (C @ H_128) * svh`,
+    scale `1/sqrt(128)` per 128-block.
+- **Native sm_89 kernels (`csrc/exl3_kernels.cuh`)**:
+  - `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` EXL3 GEMM for
+    T=1 decode and T=16/32/64/128 verify (`MT=1/2/4/8` 16-row tiles).
+  - Tiled FP16 `Xh` (`[K/16][M_pad][16]`), 5–12-stage `cp.async` ring for
+    contiguous A tiles and warp-private 16B weight-tile copies into shared
+    memory; mul1 windows decoded from shared words; 0 register spills, 243 kernels).
+  - Deterministic split-K (partition depends only on shape, never on token
+    count) with fixed-order FP32 epilogue reduction + output Hadamard + `svh`;
+    identical arithmetic for T=1/16/32/64/128 → **0-DIFF** speculative modes.
+  - DFlash-2 Q4_0 drafter + SAM hybrid share the EXL3 target `lm_head` and
+    BF16 `token_embd`; GGUF IQ3_XXS path remains unchanged.
+- **CLI**: `--model <dir-with-safetensors>` auto-detects EXL3,
+  `--format auto|gguf|exl3` overrides.
+
+#### Measured on RTX 4090 + DFlash-2 (`--mode hybrid-both`, `--max-seq 4096`, `--max-verify-t 128`)
+
+Model: `Derpyhue/Muse-Glimmer-1.5-30B-Uncensored-exl3-2.5bpw-H6-SH`
+(2.5 bpw layers, 6 bpw `lm_head`, 10.78 GiB language weights).
+
+| Workload | IQ3_XXS P2 nospec / dflash2 / hybrid | EXL3 nospec / dflash2 / hybrid | hybrid speedup | parity |
+|---|---:|---:|---:|---|
+| chat | 60.4 / 74.9 / 74.0 tok/s | 48.4 / 109.5 / **108.3** tok/s (avg_accept 2.859) | 1.46× | 203/203 0-DIFF PASS |
+| code | 59.7 / 81.3 / 81.6 tok/s | 47.9 / 239.8 / **235.3** tok/s (6.244) | 2.88× | 256/256 0-DIFF PASS |
+| edit | 44.6 / 174.6 / 180.6 tok/s | 38.0 / 238.9 / **288.2** tok/s (9.830) | 1.60× | 512/512 0-DIFF PASS |
+
+- Step profile (`bench/4090_exl3_profile.txt`, reps=5): verify T=1 18.94 ms,
+  T=16 19.25 ms (831 tok/s equivalent; only 1.6% slower than T=1), T=32
+  23.58 ms, T=64 37.27 ms, T=128 69.45 ms; DFlash-2 draft block 4.75 ms;
+  commit n=16 0.61 ms. VRAM 13,921 / 24,155 MiB at `--max-seq 4096`.
+- `make spills` PASS: 243 kernels, 0 bytes spill stores/loads, 0 stack frame
+  (max 218 registers overall; EXL3 GEMM 48–98 regs).
+- `make test` (macOS): **2038 passed, 0 failed** (new JSON, mul1 codebook,
+  trellis packing/permutation/window math, Hadamard, synthetic safetensors
+  tests). On the 4090 with `GLIMMER_EXL3_DIR` pointing at the real model:
+  2969 passed, 1 failed only because the cached IQ4_XS GGUF fixture is not
+  present on that host.
+- **EXL3 nospec parity vs `exllamav3` reference (1.7.4 built on the 4090):**
+  greedy 64/64 exact on chat, code, and edit; first-step logits cosine
+  0.99995–0.99997, top-1 exact (tokens 328/328/328), top-5 5/5 on all three.
+  exllamav3 reference nospec decode is 58.5–59.0 tok/s on this model vs
+  engine nospec 48.4 / 47.9 / 38.0 tok/s (BF16 activations vs exllamav3
+  FP32/FP16 and exllamav3's dedicated GEMV path); engine hybrid is
+  108.3 / 235.3 / 288.2 tok/s.
+- Receipts: `bench/4090_exl3_chat.json`, `bench/4090_exl3_code.json`,
+  `bench/4090_exl3_edit.json`, `bench/4090_exl3_profile.txt`.
 
 ## Verifying on a 1× RTX 4090
 
@@ -331,7 +385,8 @@ Notes for the 4090 run:
 ## Engine CLI
 
 ```
-glimmer_fast_iq --model TARGET.gguf [--dflash DFLASH.gguf]
+glimmer_fast_iq --model TARGET.gguf|EXL3_DIR [--format auto|gguf|exl3]
+                [--dflash DFLASH.gguf]
                 [--mode nospec|dflash2|hybrid|hybrid-both]
                 [--ids CSV | --ids-file FILE]
                 [--max-new N] [--max-seq N] [--stop-ids CSV]
