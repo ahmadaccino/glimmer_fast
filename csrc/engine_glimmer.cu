@@ -986,7 +986,11 @@ private:
                     d_x_ + (size_t)(B - 1) * HIDDEN_SIZE, mw_.output_norm, d_xn_, 1, HIDDEN_SIZE, RMS_NORM_EPS);
                 xlog = d_xn_; blog = 1;
             }
-            matmul(mw_.output, xlog, d_logits_, blog, true, allow_tc);
+            // Keep the lm-head on the exact direct MMVQ path for all verify
+            // widths: a cuBLAS-captured FP32-output GEMM inside verify graphs
+            // produced token diffs at T=32 (parity gate). Layer projections
+            // still use BF16-TC tiles for wide prefill/verify.
+            matmul(mw_.output, xlog, d_logits_, blog, true, false);
             k_softcap_argmax<<<blog, 1024, 0, stream_>>>(
                 d_logits_, d_out_ids_, nullptr, blog, VOCAB_SIZE, LOGIT_SCALE, LOGIT_SOFTCAP);
         }
