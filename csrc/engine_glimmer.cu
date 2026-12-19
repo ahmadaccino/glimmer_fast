@@ -303,6 +303,9 @@ public:
                 }
             }
 
+            if (lookup_used && std::getenv("GLIMMER_LOOKUP_DEBUG")) {
+                fprintf(stderr, "[lookup_acc] step=%d T=%d n_acc=%d\n", steps, T, n_acc);
+            }
             if (has_df_) {
                 int cpos = cur_pos_;
                 CUDA_CHECK(cudaMemcpyAsync(d_commit_pos_, &cpos, sizeof(int), cudaMemcpyHostToDevice, stream_));
@@ -1175,9 +1178,10 @@ private:
         for (int T : verify_widths) {
             if (T > max_verify_T_ && T != 1) continue;
             cudaGraphExec_t g = capture([&]() {
-                // T>=32 uses the cuBLAS BF16-TC path so weight reads do not scale
-                // with verify width (wide SAM windows need this).
-                forward_target_body(T, T, true, T > 16);
+                // Verify graphs use the same direct quantized MMVQ kernels as
+                // nospec/single-token decode: this is the 0-DIFF parity gate.
+                // (cuBLAS BF16-TC tiles are used only for prefill outside graphs.)
+                forward_target_body(T, T, true, false);
             });
             graph_verify_arr_[T] = g;
             graphs_.push_back(g);
@@ -1186,13 +1190,13 @@ private:
             graph_draft_ = capture([&]() { draft_body(); });
             graphs_.push_back(graph_draft_);
             for (int n = 1; n <= 16; ++n) {
-                cudaGraphExec_t g = capture([&]() { dflash_commit_body(n, d_taps_, n > 16); });
+                cudaGraphExec_t g = capture([&]() { dflash_commit_body(n, d_taps_, false); });
                 graph_commit_arr_[n] = g;
                 graphs_.push_back(g);
             }
             for (int n : {32, 64, 128}) {
                 if (n > max_verify_T_) continue;
-                cudaGraphExec_t g = capture([&]() { dflash_commit_body(n, d_taps_, true); });
+                cudaGraphExec_t g = capture([&]() { dflash_commit_body(n, d_taps_, false); });
                 graph_commit_arr_[n] = g;
                 graphs_.push_back(g);
             }
