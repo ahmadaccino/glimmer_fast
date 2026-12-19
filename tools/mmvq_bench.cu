@@ -11,24 +11,24 @@
 #include "../csrc/mmvq_smem_v2.cuh"
 using namespace glimmer;
 
-template<int GT, int BMAX>
+template<int GT, int BMAX, int RL = ((BMAX == 1) ? 1 : 2), int SPLIT = 1, int MINB = (SPLIT ? ((RL >= 2 && BMAX >= 16) ? 1 : 2) : 2)>
 static float run_bench(const uint8_t* dW, const uint8_t* dXq, void* dY,
                        int N, int K, size_t row_bytes, int active_B, int out_f32, int reps, const char* label) {
-    constexpr int RPB = (BMAX == 1) ? 32 : 64;
+    constexpr int RPB = 32 * RL;
     int grid = (N + RPB - 1) / RPB;
     int occ = 0;
-    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_mmvq_smem2<GT, BMAX, (BMAX==1?1:2)>, 256, 0);
-    k_mmvq_smem2<GT, BMAX, (BMAX==1?1:2)><<<grid, 256>>>(dW, dXq, dY, N, K, row_bytes, active_B, out_f32);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_mmvq_smem2<GT, BMAX, RL, SPLIT, MINB>, 256, 0);
+    k_mmvq_smem2<GT, BMAX, RL, SPLIT, MINB><<<grid, 256>>>(dW, dXq, dY, N, K, row_bytes, active_B, out_f32);
     cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { printf("err %s: %s\n", label, cudaGetErrorString(e)); return -1; }
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
     cudaEventRecord(e0);
     for (int i = 0; i < reps; ++i)
-        k_mmvq_smem2<GT, BMAX, (BMAX==1?1:2)><<<grid, 256>>>(dW, dXq, dY, N, K, row_bytes, active_B, out_f32);
+        k_mmvq_smem2<GT, BMAX, RL, SPLIT, MINB><<<grid, 256>>>(dW, dXq, dY, N, K, row_bytes, active_B, out_f32);
     cudaEventRecord(e1); cudaEventSynchronize(e1);
     float ms; cudaEventElapsedTime(&ms, e0, e1); ms /= reps;
     double wb = (double)N * row_bytes;
-    printf("  %-10s BMAX=%2d occ=%d grid=%5d B=%2d: %8.3f ms  %7.1f GB/s\n", label, BMAX, occ, grid, active_B, ms, wb / (ms * 1e6));
+    printf("  %-10s BMAX=%2d RL=%d split=%d minb=%d occ=%d grid=%5d B=%2d: %8.3f ms  %7.1f GB/s\n", label, BMAX, RL, SPLIT, MINB, occ, grid, active_B, ms, wb / (ms * 1e6));
     cudaEventDestroy(e0); cudaEventDestroy(e1);
     return ms;
 }
@@ -61,9 +61,36 @@ void bench_type(uint32_t gtype, int N, int K, int B, int reps) {
         cudaMemcpy(dXq, hx.data(), hx.size(), cudaMemcpyHostToDevice);
     }
     printf("== type %s N=%d K=%d row_bytes=%zu wbytes=%.1f MB\n", q4iq::ggml_type_name(gtype), N, K, row_bytes, wbytes / 1e6);
-    if (B <= 1) run_bench<GT,1>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "mmvq_smem");
-    else if (B <= 8) run_bench<GT,8>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "mmvq_smem");
-    else run_bench<GT,16>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "mmvq_smem");
+    if (B <= 1) { run_bench<GT,1>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "mmvq_smem"); }
+    if (B <= 1 && getenv("NOSPLIT1")) { run_bench<GT,1,1,0>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "nosplit1"); }
+    else if (B <= 8) { run_bench<GT,8>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "mmvq_smem"); }
+    else { run_bench<GT,16>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "mmvq_smem"); }
+    if (getenv("NOSPLIT") && B > 1) {
+        int grid = (N + 63) / 64;
+        if (B <= 8) run_bench<GT,8,2,0>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "nosplit");
+        else run_bench<GT,16,2,0>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "nosplit");
+    }
+    if (getenv("MINB3") && B > 1) {
+        if (B <= 8) run_bench<GT,8,2,0,3>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "minb3");
+        else run_bench<GT,16,2,0,3>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "minb3");
+    }
+    if (getenv("MINB4") && B > 1) {
+        if (B <= 8) run_bench<GT,8,2,0,4>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "minb4");
+        else run_bench<GT,16,2,0,4>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "minb4");
+    }
+    if (getenv("NOSPLIT1") && B > 1) {
+        int grid = (N + 31) / 32;
+        if (B <= 8) run_bench<GT,8,1,0>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "nosplit1");
+        else run_bench<GT,16,1,0>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "nosplit1");
+    }
+    if (getenv("RL2") && B <= 1) {
+        run_bench<GT,1,2,0>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "rl2");
+    }
+    if (getenv("RL1") && B > 1) {
+        int grid = (N + 31) / 32;
+        if (B <= 8) run_bench<GT,8,1>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "rl1");
+        else run_bench<GT,16,1>(dW, dXq, dY, N, K, row_bytes, B, 0, reps, "rl1");
+    }
     cudaFree(dW); cudaFree(dXq); cudaFree(dY);
 }
 

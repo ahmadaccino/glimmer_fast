@@ -155,6 +155,9 @@ public:
             has_df_ = true;
         }
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking));
+        for (int i = 0; i < 3; ++i) CUDA_CHECK(cudaStreamCreateWithFlags(&s_fork_[i], cudaStreamNonBlocking));
+        CUDA_CHECK(cudaEventCreateWithFlags(&ev_go_, cudaEventDisableTiming));
+        for (int i = 0; i < 3; ++i) CUDA_CHECK(cudaEventCreateWithFlags(&ev_done_[i], cudaEventDisableTiming));
         CUBLAS_CHECK(cublasCreate(&cublas_));
         CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
 
@@ -182,6 +185,11 @@ public:
         // Individual frees omitted for brevity; process exit or explicit free_all().
         free_all();
         if (cublas_) { cublasDestroy(cublas_); cublas_ = nullptr; }
+        for (int i = 0; i < 3; ++i) {
+            if (ev_done_[i]) { cudaEventDestroy(ev_done_[i]); ev_done_[i] = nullptr; }
+            if (s_fork_[i]) { cudaStreamDestroy(s_fork_[i]); s_fork_[i] = nullptr; }
+        }
+        if (ev_go_) { cudaEventDestroy(ev_go_); ev_go_ = nullptr; }
         if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
     }
 
@@ -530,6 +538,9 @@ private:
     bool graphs_captured_ = false;
 
     cudaStream_t stream_ = nullptr;
+    cudaStream_t s_fork_[3] = {nullptr, nullptr, nullptr};
+    cudaEvent_t ev_go_ = nullptr;
+    cudaEvent_t ev_done_[3] = {nullptr, nullptr, nullptr};
     cublasHandle_t cublas_ = nullptr;
 
     // Host-side persistent SAM for hybrid mode
@@ -971,10 +982,16 @@ private:
             default: return false;
         }
     }
-    void launch_mmvq_smem2(const GMat& W, const __nv_bfloat16* X, void* Y, int B, bool out_f32) {
-        const int K = W.K, N = W.N;
-        k_quantize_bf16_to_q8_pad<<<dim3((unsigned)B, (unsigned)(K / 128)), 128, 0, stream_>>>(
+    void quantize_x_q8p(const __nv_bfloat16* X, int B, int K, cudaStream_t st = nullptr) {
+        if (!st) st = stream_;
+        k_quantize_bf16_to_q8_pad<<<dim3((unsigned)B, (unsigned)(K / 128)), 128, 0, st>>>(
             X, d_q8p_, K);
+    }
+    void launch_mmvq_smem2(const GMat& W, const __nv_bfloat16* X, void* Y, int B, bool out_f32,
+                           bool pre_quantized = false, cudaStream_t st = nullptr) {
+        if (!st) st = stream_;
+        const int K = W.K, N = W.N;
+        if (!pre_quantized) quantize_x_q8p(X, B, K, st);
         const int n_blks = K >> 5;
         for (int off = 0; off < B; off += 16) {
             const int bc = std::min(16, B - off);
@@ -987,13 +1004,16 @@ private:
                 constexpr int GT = decltype(gt_tag)::value;
                 if (bmax == 1) {
                     const int grid = (N + 32 - 1) / 32;
-                    k_mmvq_smem2<GT, 1, 1><<<grid, 256, 0, stream_>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
+                    k_mmvq_smem2<GT, 1, 1, 1><<<grid, 256, 0, st>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
                 } else if (bmax == 8) {
-                    const int grid = (N + 64 - 1) / 64;
-                    k_mmvq_smem2<GT, 8, 2><<<grid, 256, 0, stream_>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
+                    const int grid = (N + 32 - 1) / 32;
+                    k_mmvq_smem2<GT, 8, 1, 1><<<grid, 256, 0, st>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
+                } else if (N <= 4608) {
+                    const int grid = (N + 32 - 1) / 32;
+                    k_mmvq_smem2<GT, 16, 1, 1><<<grid, 256, 0, st>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
                 } else {
                     const int grid = (N + 64 - 1) / 64;
-                    k_mmvq_smem2<GT, 16, 2><<<grid, 256, 0, stream_>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
+                    k_mmvq_smem2<GT, 16, 2, 1><<<grid, 256, 0, st>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
                 }
             };
             switch (W.gtype) {
@@ -1047,6 +1067,30 @@ private:
                 default: break;
             }
         }
+    }
+
+    // Matmul with X already quantized into d_q8p_ (see quantize_x_q8p).
+    void matmul_preq(const GMat& W, const __nv_bfloat16* X, void* Y, int B, bool out_f32, cudaStream_t st = nullptr) {
+        if (use_mmvq_smem_ && B > 1 && (W.K % 256) == 0 && !W.is_bf16 && !W.is_f32 &&
+            mmvq_v2_supported(W.gtype)) {
+            launch_mmvq_smem2(W, X, Y, B, out_f32, true, st);
+        } else {
+            matmul(W, X, Y, B, out_f32, false);
+        }
+    }
+    // B=1 old MMVQ path with X already quantized into d_q8_, on a chosen stream.
+    void launch_mmvq_direct_preq(const GMat& W, const __nv_bfloat16* X, void* Y, int B, bool out_f32, cudaStream_t st) {
+        const int K = W.K, N = W.N;
+        auto dispatch = [&](auto bt_tag) {
+            constexpr int BT = decltype(bt_tag)::value;
+            #define CALL_MMQ(GT) do { \
+                if (out_f32) k_mmvq_warp<GT, BT, true><<<dim3((unsigned)((N + 3) / 4)), 128, 0, st>>>(W.ptr, d_q8_, Y, N, K, W.row_bytes, B); \
+                else         k_mmvq_warp<GT, BT, false><<<dim3((unsigned)((N + 3) / 4)), 128, 0, st>>>(W.ptr, d_q8_, Y, N, K, W.row_bytes, B); \
+            } while (0)
+            GLIMMER_DISPATCH_QUANT(W.gtype, CALL_MMQ);
+            #undef CALL_MMQ
+        };
+        dispatch(std::integral_constant<int, 1>{});
     }
 
     // ======================= matmul =======================
@@ -1144,7 +1188,7 @@ private:
         // Used for decode/verify graphs (allow_tc=false: no cuBLAS) and for
         // any B <= 16; wide prefill (B > 16, allow_tc=true) keeps the
         // dequant-tile + cuBLAS BF16-TC path.
-        if (use_mmvq_smem_ && B > 0 && (W.K % 256) == 0 && !W.is_bf16 && !W.is_f32 &&
+        if (use_mmvq_smem_ && B > 1 && (W.K % 256) == 0 && !W.is_bf16 && !W.is_f32 &&
             mmvq_smem_supported(W.gtype) && (B <= 16 || !allow_tc)) {
             if (mmvq_v2_supported(W.gtype)) launch_mmvq_smem2(W, X, Y, B, out_f32);
             else launch_mmvq_smem(W, X, Y, B, out_f32);
@@ -1204,14 +1248,50 @@ private:
         for (int l = 0; l < NUM_LAYERS; ++l) {
             const auto& lw = mw_.layers[l];
             k_rmsnorm<true, false><<<B, 256, 0, stream_>>>(d_x_, lw.attn_norm, d_h_, B, HIDDEN_SIZE, RMS_NORM_EPS);
-            matmul(lw.wq, d_h_, d_q_raw_, B, false, allow_tc);
-            prof_mark(PS_WQ);
-            matmul(lw.wk, d_h_, d_k_raw_, B, false, allow_tc);
-            prof_mark(PS_WK);
-            matmul(lw.wv, d_h_, d_v_raw_, B, false, allow_tc);
-            prof_mark(PS_WV);
-            matmul(lw.wgate, d_h_, d_gate_, B, false, allow_tc);
-            prof_mark(PS_WGATE);
+            const bool fork_qkvg = (allow_tc == false) && use_mmvq_smem_ &&
+                mmvq_smem_supported(lw.wq.gtype) && mmvq_smem_supported(lw.wk.gtype) &&
+                mmvq_smem_supported(lw.wv.gtype) && mmvq_smem_supported(lw.wgate.gtype) &&
+                (B > 1 ? (mmvq_v2_supported(lw.wq.gtype) && mmvq_v2_supported(lw.wk.gtype) &&
+                          mmvq_v2_supported(lw.wv.gtype) && mmvq_v2_supported(lw.wgate.gtype))
+                       : true) && (lw.wq.K == HIDDEN_SIZE || B == 1);
+            if (fork_qkvg) {
+                // Quantize d_h_ once, then fan out wq / wk / wv / wgate on 4 streams
+                // (wk/wv/wgate are small and would otherwise idle most SMs).
+                if (B > 1) {
+                    quantize_x_q8p(d_h_, B, HIDDEN_SIZE);
+                } else {
+                    q4iq::k_quantize_bf16_to_q8_1<<<dim3((unsigned)B, (unsigned)(HIDDEN_SIZE / 128)), 128, 0, stream_>>>(d_h_, d_q8_, HIDDEN_SIZE);
+                }
+                CUDA_CHECK(cudaEventRecord(ev_go_, stream_));
+                auto launch_on = [&](cudaStream_t st, const GMat& Wm, void* Yo) {
+                    if (B > 1) matmul_preq(Wm, d_h_, Yo, B, false, st);
+                    else launch_mmvq_direct_preq(Wm, d_h_, Yo, B, false, st);
+                };
+                launch_on(stream_, lw.wq, d_q_raw_);
+                prof_mark(PS_WQ);
+                CUDA_CHECK(cudaStreamWaitEvent(s_fork_[0], ev_go_, 0));
+                launch_on(s_fork_[0], lw.wgate, d_gate_);
+                CUDA_CHECK(cudaEventRecord(ev_done_[0], s_fork_[0]));
+                CUDA_CHECK(cudaStreamWaitEvent(s_fork_[1], ev_go_, 0));
+                launch_on(s_fork_[1], lw.wk, d_k_raw_);
+                CUDA_CHECK(cudaEventRecord(ev_done_[1], s_fork_[1]));
+                CUDA_CHECK(cudaStreamWaitEvent(s_fork_[2], ev_go_, 0));
+                launch_on(s_fork_[2], lw.wv, d_v_raw_);
+                CUDA_CHECK(cudaEventRecord(ev_done_[2], s_fork_[2]));
+                for (int si = 0; si < 3; ++si) CUDA_CHECK(cudaStreamWaitEvent(stream_, ev_done_[si], 0));
+                prof_mark(PS_WK);
+                prof_mark(PS_WV);
+                prof_mark(PS_WGATE);
+            } else {
+                matmul(lw.wq, d_h_, d_q_raw_, B, false, allow_tc);
+                prof_mark(PS_WQ);
+                matmul(lw.wk, d_h_, d_k_raw_, B, false, allow_tc);
+                prof_mark(PS_WK);
+                matmul(lw.wv, d_h_, d_v_raw_, B, false, allow_tc);
+                prof_mark(PS_WV);
+                matmul(lw.wgate, d_h_, d_gate_, B, false, allow_tc);
+                prof_mark(PS_WGATE);
+            }
             const int apply_rope = layer_has_rope(l) ? 1 : 0;
             k_qknorm_rope<<<dim3((unsigned)B, NUM_Q_HEADS), 128, 0, stream_>>>(
                 d_q_raw_, lw.q_norm, d_qn_, d_pos_base_, 0, B, NUM_Q_HEADS, apply_rope, ROPE_THETA, RMS_NORM_EPS);
@@ -1232,10 +1312,18 @@ private:
             k_rmsnorm<true, false><<<B, 256, 0, stream_>>>(
                 d_x_, lw.ffn_norm, d_h_, B, HIDDEN_SIZE, RMS_NORM_EPS);
             prof_mark(PS_ANORM);
-            matmul(lw.mlp_gate, d_h_, d_mlp_gate_, B, false, allow_tc);
-            prof_mark(PS_MLPGATE);
-            matmul(lw.mlp_up, d_h_, d_mlp_up_, B, false, allow_tc);
-            prof_mark(PS_MLPUP);
+            if (B > 1 && allow_tc == false && use_mmvq_smem_ && mmvq_v2_supported(lw.mlp_gate.gtype)) {
+                quantize_x_q8p(d_h_, B, HIDDEN_SIZE);
+                matmul_preq(lw.mlp_gate, d_h_, d_mlp_gate_, B, false);
+                prof_mark(PS_MLPGATE);
+                matmul_preq(lw.mlp_up, d_h_, d_mlp_up_, B, false);
+                prof_mark(PS_MLPUP);
+            } else {
+                matmul(lw.mlp_gate, d_h_, d_mlp_gate_, B, false, allow_tc);
+                prof_mark(PS_MLPGATE);
+                matmul(lw.mlp_up, d_h_, d_mlp_up_, B, false, allow_tc);
+                prof_mark(PS_MLPUP);
+            }
             k_silu_mul<<<(B * INTERMEDIATE + 255) / 256, 256, 0, stream_>>>(
                 d_mlp_act_, d_mlp_gate_, d_mlp_up_, B * INTERMEDIATE);
             prof_mark(PS_MLPACT);
@@ -1305,13 +1393,15 @@ private:
             const auto& lw = dw_.layers[l];
             k_rmsnorm<true, false><<<DF_BLOCK_SIZE, 256, 0, stream_>>>(
                 d_df_x_, lw.attn_norm, d_df_h_, DF_BLOCK_SIZE, DF_HIDDEN_SIZE, DF_RMS_NORM_EPS);
-            matmul(lw.aconv_proj, d_df_h_, d_df_ac_, DF_BLOCK_SIZE, false, false);
+            quantize_x_q8p(d_df_h_, DF_BLOCK_SIZE, DF_HIDDEN_SIZE);
+            matmul_preq(lw.aconv_proj, d_df_h_, d_df_ac_, DF_BLOCK_SIZE, false);
             k_dflash_grouped_conv<<<DF_BLOCK_SIZE, 256, 0, stream_>>>(
                 d_df_h_, d_df_ac_, lw.aconv_base, d_df_c1_, DF_BLOCK_SIZE, 0);
             prof_mark(PS_DF_ACONV);
-            matmul(lw.wq, d_df_c1_, d_df_qraw_, DF_BLOCK_SIZE, false, false);
-            matmul(lw.wk, d_df_c1_, d_df_kraw_, DF_BLOCK_SIZE, false, false);
-            matmul(lw.wv, d_df_c1_, d_df_vraw_, DF_BLOCK_SIZE, false, false);
+            quantize_x_q8p(d_df_c1_, DF_BLOCK_SIZE, DF_HIDDEN_SIZE);
+            matmul_preq(lw.wq, d_df_c1_, d_df_qraw_, DF_BLOCK_SIZE, false);
+            matmul_preq(lw.wk, d_df_c1_, d_df_kraw_, DF_BLOCK_SIZE, false);
+            matmul_preq(lw.wv, d_df_c1_, d_df_vraw_, DF_BLOCK_SIZE, false);
             prof_mark(PS_DF_QKV);
             k_qknorm_rope<<<dim3(DF_BLOCK_SIZE, DF_NUM_Q_HEADS), 128, 0, stream_>>>(
                 d_df_qraw_, lw.q_norm, d_df_qrot_, d_ctx_len_, 0, DF_BLOCK_SIZE, DF_NUM_Q_HEADS, 1, DF_ROPE_THETA, DF_RMS_NORM_EPS);
@@ -1330,12 +1420,14 @@ private:
             prof_mark(PS_DF_WO);
             k_rmsnorm<true, false><<<DF_BLOCK_SIZE, 256, 0, stream_>>>(
                 d_df_x_, lw.ffn_norm, d_df_h_, DF_BLOCK_SIZE, DF_HIDDEN_SIZE, DF_RMS_NORM_EPS);
-            matmul(lw.fconv_proj, d_df_h_, d_df_mc_, DF_BLOCK_SIZE, false, false);
+            quantize_x_q8p(d_df_h_, DF_BLOCK_SIZE, DF_HIDDEN_SIZE);
+            matmul_preq(lw.fconv_proj, d_df_h_, d_df_mc_, DF_BLOCK_SIZE, false);
             k_dflash_grouped_conv<<<DF_BLOCK_SIZE, 256, 0, stream_>>>(
                 d_df_h_, d_df_mc_, lw.fconv_base, d_df_c2_, DF_BLOCK_SIZE, 0);
             prof_mark(PS_DF_FCONV);
-            matmul(lw.wgate, d_df_c2_, d_df_gate_, DF_BLOCK_SIZE, false, false);
-            matmul(lw.wup, d_df_c2_, d_df_up_, DF_BLOCK_SIZE, false, false);
+            quantize_x_q8p(d_df_c2_, DF_BLOCK_SIZE, DF_HIDDEN_SIZE);
+            matmul_preq(lw.wgate, d_df_c2_, d_df_gate_, DF_BLOCK_SIZE, false);
+            matmul_preq(lw.wup, d_df_c2_, d_df_up_, DF_BLOCK_SIZE, false);
             prof_mark(PS_DF_GU);
             k_silu_mul<<<(DF_BLOCK_SIZE * DF_INTERMEDIATE + 255) / 256, 256, 0, stream_>>>(
                 d_df_act_, d_df_gate_, d_df_up_, DF_BLOCK_SIZE * DF_INTERMEDIATE);
@@ -1350,12 +1442,13 @@ private:
         k_rmsnorm<true, false><<<DF_BLOCK_SIZE, 256, 0, stream_>>>(
             d_df_x_, dw_.output_norm, d_df_xn_, DF_BLOCK_SIZE, DF_HIDDEN_SIZE, DF_RMS_NORM_EPS);
         prof_mark(PS_DF_FNORM);
-        matmul(mw_.output, d_df_xn_, d_df_logits_, DF_BLOCK_SIZE, true, false);
+        quantize_x_q8p(d_df_xn_, DF_BLOCK_SIZE, DF_HIDDEN_SIZE);
+        matmul_preq(mw_.output, d_df_xn_, d_df_logits_, DF_BLOCK_SIZE, true);
         prof_mark(PS_DF_LMH);
         k_topk16_rows<<<DF_PREDICT_SLOTS, 256, 0, stream_>>>(
             d_df_logits_ + VOCAB_SIZE, d_df_vals_, d_df_ids_, DF_PREDICT_SLOTS, VOCAB_SIZE);
         prof_mark(PS_DF_TOPK);
-        matmul(dw_.sel_hidden, d_df_xn_, d_df_hproj_, DF_BLOCK_SIZE, false, false);
+        matmul_preq(dw_.sel_hidden, d_df_xn_, d_df_hproj_, DF_BLOCK_SIZE, false);
         k_dflash_selector_greedy<<<1, 512, 0, stream_>>>(
             d_anchor_, d_df_ids_, d_df_vals_, d_df_hproj_,
             dw_.sel_pred_cb, dw_.sel_succ_cb, d_draft_block_);
@@ -1367,10 +1460,16 @@ private:
         prof_mark(PS_CM_FC);
         k_rmsnorm<true, false><<<n_tok, 256, 0, stream_>>>(
             d_df_ctx_h_, dw_.enc_output_norm, d_df_ctx_h_, n_tok, DF_HIDDEN_SIZE, DF_RMS_NORM_EPS);
+        if (n_tok > 1 && allow_tc == false) quantize_x_q8p(d_df_ctx_h_, n_tok, DF_HIDDEN_SIZE);
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             const auto& lw = dw_.layers[l];
-            matmul(lw.wk, d_df_ctx_h_, d_df_kctx_, n_tok, false, allow_tc);
-            matmul(lw.wv, d_df_ctx_h_, d_df_vctx_, n_tok, false, allow_tc);
+            if (n_tok > 1 && allow_tc == false) {
+                matmul_preq(lw.wk, d_df_ctx_h_, d_df_kctx_, n_tok, false);
+                matmul_preq(lw.wv, d_df_ctx_h_, d_df_vctx_, n_tok, false);
+            } else {
+                matmul(lw.wk, d_df_ctx_h_, d_df_kctx_, n_tok, false, allow_tc);
+                matmul(lw.wv, d_df_ctx_h_, d_df_vctx_, n_tok, false, allow_tc);
+            }
             k_qknorm_rope<<<dim3((unsigned)n_tok, DF_NUM_KV_HEADS), 128, 0, stream_>>>(
                 d_df_kctx_, lw.k_norm, d_df_kctx_, d_commit_pos_, 0, n_tok, DF_NUM_KV_HEADS, 1, DF_ROPE_THETA, DF_RMS_NORM_EPS);
             k_dflash_store_ctx_ring<<<n_tok, 256, 0, stream_>>>(

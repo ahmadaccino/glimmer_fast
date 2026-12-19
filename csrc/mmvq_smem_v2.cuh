@@ -232,8 +232,8 @@ __device__ __forceinline__ void mmvq_accum(const SliceDec& d, const int* w, cons
     }
 }
 
-template<int GTYPE, int BMAX, int RL>
-__global__ void __launch_bounds__(256, (RL * BMAX >= 16) ? 1 : 2) k_mmvq_smem2(
+template<int GTYPE, int BMAX, int RL, int SPLIT_SB0 = 1, int MINB = (SPLIT_SB0 ? ((BMAX >= 16) ? 1 : 2) : 2)>
+__global__ void __launch_bounds__(256, MINB) k_mmvq_smem2(
     const uint8_t* __restrict__ W,          // [N, row_bytes]
     const uint8_t* __restrict__ X_q8p,      // [BMAX, K/32] x 48 bytes
     void* __restrict__ Y,                   // [BMAX, N] bf16 or f32
@@ -261,11 +261,12 @@ __global__ void __launch_bounds__(256, (RL * BMAX >= 16) ? 1 : 2) k_mmvq_smem2(
 
     __shared__ __align__(16) uint8_t sx[BMAX * 8 * Q8PAD_BYTES];
 
-    float acc[RL][4][BMAX];
+    constexpr int NACC = SPLIT_SB0 ? 4 : 1;
+    float acc[RL][NACC][BMAX];
     #pragma unroll
     for (int r = 0; r < RL; ++r)
         #pragma unroll
-        for (int s = 0; s < 4; ++s)
+        for (int s = 0; s < NACC; ++s)
             #pragma unroll
             for (int t = 0; t < BMAX; ++t) acc[r][s][t] = 0.0f;
 
@@ -311,7 +312,7 @@ __global__ void __launch_bounds__(256, (RL * BMAX >= 16) ? 1 : 2) k_mmvq_smem2(
                     const half2 ds2 = *reinterpret_cast<const half2*>(xp + 32);
                     #pragma unroll
                     for (int r = 0; r < RL; ++r) {
-                        mmvq_accum<GTYPE>(dec[r], w, ds2, acc[r][j][t]);
+                        mmvq_accum<GTYPE>(dec[r], w, ds2, acc[r][SPLIT_SB0 ? j : 0][t]);
                     }
                 }
                 __syncthreads();
@@ -324,9 +325,14 @@ __global__ void __launch_bounds__(256, (RL * BMAX >= 16) ? 1 : 2) k_mmvq_smem2(
     for (int r = 0; r < RL; ++r) {
         #pragma unroll
         for (int t = 0; t < BMAX; ++t) {
-            const float p0 = acc[r][0][t], p1 = acc[r][1][t], p2 = acc[r][2][t], p3 = acc[r][3][t];
-            const float v0 = p0 + p2, v1 = p1 + p3;
-            float v = v0 + v1;
+            float v;
+            if constexpr (SPLIT_SB0) {
+                const float p0 = acc[r][0][t], p1 = acc[r][1][t], p2 = acc[r][2][t], p3 = acc[r][3][t];
+                const float v0 = p0 + p2, v1 = p1 + p3;
+                v = v0 + v1;
+            } else {
+                v = acc[r][0][t];
+            }
             v += __shfl_xor_sync(0xFFFFFFFFu, v, 4);
             v += __shfl_xor_sync(0xFFFFFFFFu, v, 2);
             v += __shfl_xor_sync(0xFFFFFFFFu, v, 1);
