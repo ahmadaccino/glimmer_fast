@@ -208,6 +208,64 @@ driver 615.71.09, CUDA 12.6 / nvcc V12.6.85, 80 GB disk, 62 GB RAM):
   edit prompt because of early mismatches (TODO edits) on wide windows; an
   adaptive verify-width cap keeps it close. Full receipts are under `bench/`.
 
+## Phase 2 (branch `feat/phase2-exl3-speedups`)
+
+Goal: faster speculative verify on 1× RTX 4090 while keeping **bit-identical**
+0-DIFF parity with Phase 1 / llama.cpp and 0 spills.
+
+### What was tried and why the final design is exact-MMVQ
+
+1. **Fused dequant → FP16 Tensor Core verify** (`mma.sync m16n8k16`) was
+   prototyped: it removed the per-token quantized dot work, but its numerics
+   (FP16-rounded weights/activations) changed greedy tokens within ~20 tokens
+   on the chat prompt (vs llama.cpp), so it cannot satisfy the 0-DIFF gate.
+2. **Exact MMVQ with shared-memory X staging** (`csrc/mmvq_smem.cuh`,
+   `csrc/mmvq_smem_v2.cuh`) keeps the Phase 1 arithmetic *exactly* (same
+   `dot256_sub8_typed` decode, same integer dp4a sum, same per-token float
+   expression, same modulo-4 super-block fan-in and butterfly reduction), and
+   only changes data movement:
+   - v2: X_q8 is quantized into a padded 48-byte block layout
+     (`k_quantize_bf16_to_q8_pad`), staged per K-chunk in shared memory and
+     loaded with 16-byte vector loads; a block owns 32–64 weight rows
+     (RL=1/2 rows per lane) so X loads are reused across rows.
+   - B=16 verify uses `BMAX=16, RL=2` (0 spills, 186 regs); B=1 decode keeps
+     the Phase 1 `k_mmvq_warp` kernel (bit-identical arithmetic).
+   - Target `wq/wk/wv/wgate` are fanned out on 4 CUDA streams after one shared
+     X quantization (the small wk/wv/wgate matmuls no longer idle 95% of SMs).
+   - X quantization is shared across matmuls that consume the same input
+     (`matmul_preq`).
+   - Verify widths T=32/64/128 are supported (exact) by running 16-token
+     passes inside the same kernel launch; weights are re-read per 16 tokens,
+     so T=16 is the fastest verify width per token.
+
+### Measured (RTX 4090, IQ3_XXS + DFlash-2, `--mode hybrid-both`, `--max-verify-t 128`)
+
+| Workload | nospec P1 → P2 | dflash2 P1 → P2 | hybrid P1 → P2 | parity |
+|---|---:|---:|---:|---|
+| chat | 58.3 → 60.4 tok/s | 49.9 → 74.9 | 49.2 → 74.0 | 214/214 0-DIFF PASS |
+| code | 57.5 → 59.7 tok/s | 54.1 → 81.3 | 54.2 → 81.6 | 256/256 0-DIFF PASS |
+| edit | 43.3 → 44.6 tok/s | 122.3 → 174.6 | 120.4 → 180.6 | 512/512 0-DIFF PASS |
+
+- `make spills` PASS (228 kernels, 0 bytes spill stores/loads/stack).
+- Greedy nospec tokens on chat/code/edit are **bit-identical** to Phase 1 and
+  match `llama.cpp` 64/64 exact on all three prompts (re-verified).
+- Step profile (`bench/4090_p2_profile.txt`): T=1 verify ~14.5 ms, T=16 verify
+  ~35.4 ms (was ~61 ms in Phase 1), DFlash-2 draft block ~4.9 ms, commit ~0.6 ms.
+- Receipts: `bench/4090_p2_chat.json`, `bench/4090_p2_code.json`,
+  `bench/4090_p2_edit.json`, `bench/4090_p2_profile.txt`.
+
+### EXL3 (2.5–3.0 bpw)
+
+EXL3 weights **do exist** on Hugging Face, e.g.:
+- `Honkware/Muse-Glimmer-1.5-30B-exl3-2.5bpw` / `-3.0bpw` / `-3.5bpw` (base)
+- `Derpyhue/Muse-Glimmer-1.5-30B-Uncensored-exl3-2.5bpw-H6-SH` (uncensored, ~13.0 GB)
+- `IndrasMirror/Muse-Glimmer-1.5-30B-XQ-EXL3-Uncensored`, `aktor-lab/Muse-Glimmer-1.5-30B-EXL3-3.0bpw`
+
+They are ExLlamaV3 safetensors (trellis/EXL3 bit-packing + Hadamard rotation),
+not GGUF. **An EXL3 loader and native sm_89 EXL3 Tensor-Core kernels were NOT
+implemented in Phase 2** — that is a separate kernel/format project (ExLamaV3
+EXL3 GEMM format) and none of the EXL3 repos were downloaded or benchmarked.
+
 ## Verifying on a 1× RTX 4090
 
 The commands below are the exact ones used on the Vast.ai 1× RTX 4090. They
