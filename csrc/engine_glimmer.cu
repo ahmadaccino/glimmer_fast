@@ -247,10 +247,14 @@ public:
                     WideWindowConfig cfg;
                     cfg.pl_boost_ctx = pl_boost_ctx_;
                     cfg.pl_boost_avail = pl_boost_avail_;
-                    // Adaptive cap: after a short lookup acceptance, do not
-                    // immediately re-pay a 64/128-token verify window; grow
-                    // back after a full-width accept. (Keeps 0-DIFF numerics.)
-                    cfg.max_verify_T = std::min(max_verify_T_, lookup_cap);
+                    // Adaptive caps: (a) after a short lookup acceptance do not
+                    // immediately re-pay a 64/128-token verify window (grow back
+                    // after a full-width accept); (b) a short current suffix
+                    // match cannot justify a wide verify window. Both preserve
+                    // exact target numerics / 0-DIFF speculation.
+                    const int match_cap = ((int)mlen >= pl_boost_ctx_) ? max_verify_T_
+                                        : (((int)mlen >= 8) ? 32 : 16);
+                    cfg.max_verify_T = std::min(std::min(max_verify_T_, lookup_cap), match_cap);
                     VerifyPlan plan = plan_lookup_verify(
                         ep, (ep == SamLookup::NONE) ? -1 : (int)mlen,
                         (int)hist.size(), rem_new, cur_pos_, max_seq_, pl_win, cfg);
