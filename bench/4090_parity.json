@@ -1,0 +1,150 @@
+{
+  "task": "glimmer-fast-4090",
+  "date": "2026-12-19",
+  "host": {
+    "cloud": "Vast.ai instance 66806069",
+    "gpu": "NVIDIA GeForce RTX 4090 24564 MiB",
+    "driver": "615.71.09",
+    "cuda": "12.6 (nvcc V12.6.85)",
+    "cpu_count": 12,
+    "ram_gb": 62
+  },
+  "model": {
+    "target": "AtomicChat/Muse-Glimmer-1.5-30B-Uncensored-GGUF IQ3_XXS",
+    "target_bytes": 11142406592,
+    "drafter": "ggml-org/Muse-Glimmer-1.5-30B-GGUF dflash-Muse-Glimmer-1.5-30B-Q4_0.gguf",
+    "drafter_bytes": 1573620736
+  },
+  "engine": {
+    "commit": "5e07e25ddf5fc1354469686478a678225fa0cfc6",
+    "build": "make sm89 (nvcc -O3 -std=c++17 --use_fast_math -arch=sm_89)",
+    "build_ok": true,
+    "spills": {
+      "kernels": 152,
+      "max_registers": 56,
+      "spill_stores_bytes": 0,
+      "spill_loads_bytes": 0,
+      "stack_frame_bytes": 0,
+      "pass": true
+    }
+  },
+  "reference": {
+    "project": "ggml-org/llama.cpp",
+    "commit": "6e57182938fdf4a0a201d12efadef3534b8bed4d",
+    "build": "cmake CUDA sm_89",
+    "tool": "llama_ref (public llama.cpp API, greedy)"
+  },
+  "token_parity_nospec_vs_llama": {
+    "chat": {
+      "prompt_tokens": 166,
+      "max_new": 64,
+      "match": 64,
+      "n": 64,
+      "exact": true
+    },
+    "code": {
+      "prompt_tokens": 174,
+      "max_new": 64,
+      "match": 64,
+      "n": 64,
+      "exact": true
+    },
+    "edit": {
+      "prompt_tokens": 854,
+      "max_new": 64,
+      "match": 64,
+      "n": 64,
+      "exact": true
+    }
+  },
+  "speculative_parity_vs_nospec": {
+    "chat": {
+      "tokens": 214,
+      "match": 214,
+      "n": 214,
+      "verdict": "0-DIFF PASS"
+    },
+    "code": {
+      "tokens": 256,
+      "match": 256,
+      "n": 256,
+      "verdict": "0-DIFF PASS"
+    },
+    "edit": {
+      "tokens": 512,
+      "match": 512,
+      "n": 512,
+      "verdict": "0-DIFF PASS"
+    }
+  },
+  "logits_parity_chat_prompt": {
+    "vocab": 202048,
+    "max_abs_diff": 0.4081850051879883,
+    "mean_abs_diff": 0.05540014198545328,
+    "cosine": 0.9999802922467866,
+    "top1_match": true,
+    "engine_top1": 328,
+    "ref_top1": 328,
+    "top5_overlap": 5,
+    "top16_overlap": 16,
+    "tolerance_used": 0.5,
+    "pass_at_tol": true,
+    "note": "not bit-identical; quantized kernel/accumulation order differs from llama.cpp"
+  },
+  "benchmarks": {
+    "chat": {
+      "prompt": "chat",
+      "prompt_tokens": 166,
+      "max_new": 256,
+      "tokens": 214,
+      "nospec_tps": 58.3,
+      "dflash2_tps": 49.9,
+      "hybrid_tps": 49.2,
+      "nospec_avg_accept": 1.0,
+      "dflash2_avg_accept": 3.1,
+      "hybrid_avg_accept": 3.056,
+      "prefill_tps": 1201.8,
+      "vram_used_mib": 13397,
+      "vram_total_mib": 24155,
+      "receipt": "bench/4090_iq3xxs_chat.json"
+    },
+    "code": {
+      "prompt": "code",
+      "prompt_tokens": 174,
+      "max_new": 256,
+      "tokens": 256,
+      "nospec_tps": 57.5,
+      "dflash2_tps": 54.1,
+      "hybrid_tps": 54.2,
+      "nospec_avg_accept": 1.0,
+      "dflash2_avg_accept": 3.481,
+      "hybrid_avg_accept": 3.481,
+      "prefill_tps": 1246.9,
+      "vram_used_mib": 13397,
+      "vram_total_mib": 24155,
+      "receipt": "bench/4090_iq3xxs_code.json"
+    },
+    "edit": {
+      "prompt": "edit/verbatim-copy",
+      "prompt_tokens": 854,
+      "max_new": 512,
+      "tokens": 512,
+      "nospec_tps": 43.3,
+      "dflash2_tps": 122.3,
+      "hybrid_tps": 120.4,
+      "nospec_avg_accept": 1.0,
+      "dflash2_avg_accept": 8.286,
+      "hybrid_avg_accept": 9.827,
+      "prefill_tps": 1693.8,
+      "vram_used_mib": 13397,
+      "vram_total_mib": 24155,
+      "receipt": "bench/4090_iq3xxs_edit.json"
+    }
+  },
+  "notes": [
+    "Benchmarks use --max-seq 4096, --max-verify-t 128, --mode hybrid-both, stop ids 200001,200008.",
+    "DFlash-2 block-16 drafter loads (81 tensors) and drafts; acceptance is not near zero (3.1-8.3 avg).",
+    "On chat/code acceptance is below break-even so dflash2/hybrid are slightly slower than nospec; on edit dflash2 is 2.82x nospec and hybrid 2.78x.",
+    "Hybrid uses adaptive lookup verify-width caps to avoid re-paying wide windows after short accepts."
+  ]
+}

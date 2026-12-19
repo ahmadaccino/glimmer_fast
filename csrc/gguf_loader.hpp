@@ -98,8 +98,10 @@ public:
             meta_[key] = std::move(mv);
         }
 
+        raw_tensors_.clear();
         tensors_.clear();
         tensors_.reserve((size_t)std::min<uint64_t>(tensor_count, 4096));
+        raw_tensors_.reserve((size_t)std::min<uint64_t>(tensor_count, 4096));
         by_name_.clear();
         for (uint64_t ti = 0; ti < tensor_count; ++ti) {
             GgufTensor t;
