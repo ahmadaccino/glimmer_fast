@@ -69,6 +69,8 @@ def parse_engine_out(stdout: str):
                 }
         elif line.startswith("ALL_HYBRID_IDS:") and cur:
             cur["out_ids"] = line.split(":", 1)[1]
+        elif line.startswith("VRAM_USED_MIB="):
+            pass
         elif line.startswith("ALL_NOSPEC_IDS:") and cur:
             cur["nospec_ids"] = line.split(":", 1)[1]
         elif line.startswith("ALL_DFLASH2_IDS:") and cur:
@@ -108,6 +110,13 @@ def run_suite(args, prompts):
         print(p.stderr[-4000:], file=sys.stderr)
         sys.exit(p.returncode)
 
+    vram_used_mib = None
+    vram_total_mib = None
+    m = re.search(r"VRAM_USED_MIB=([\d.]+) VRAM_TOTAL_MIB=([\d.]+)", p.stdout)
+    if m:
+        vram_used_mib = float(m.group(1))
+        vram_total_mib = float(m.group(2))
+
     rows = parse_engine_out(p.stdout)
     tag = primary_tag(args.mode)
     per = []
@@ -145,6 +154,8 @@ def run_suite(args, prompts):
         "avg_accept": round(sum(acc_all) / max(1, len(acc_all)), 3),
         "parity_ok": parity_ok,
         "parity_n": parity_n,
+        "vram_used_mib": vram_used_mib,
+        "vram_total_mib": vram_total_mib,
         "wall_s": round(wall, 1),
         "cmd": cmd,
         "prompts": per,

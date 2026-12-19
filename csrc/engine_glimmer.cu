@@ -159,6 +159,14 @@ public:
         allocate_caches_and_scratch();
         warmup();
         capture_graphs();
+        {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
+                const double used_mib = (double)(total_b - free_b) / 1048576.0;
+                const double total_mib = (double)total_b / 1048576.0;
+                printf("VRAM_USED_MIB=%.0f VRAM_TOTAL_MIB=%.0f\n", used_mib, total_mib);
+            }
+        }
         printf("Engine ready: model=%s%s max_seq=%d max_verify_T=%d graphs=%d\n",
                model_path_.c_str(), has_df_ ? (" + drafter=" + dflash_path_).c_str() : "",
                max_seq_, max_verify_T_, graphs_captured_ ? 1 : 0);
