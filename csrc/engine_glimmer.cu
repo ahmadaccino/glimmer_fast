@@ -249,6 +249,10 @@ public:
                         got_lookup = true;
                         lookup_used = true;
                         pl_win = plan.new_pl_win;
+                        if (std::getenv("GLIMMER_LOOKUP_DEBUG")) {
+                            fprintf(stderr, "[lookup] step=%d T=%d best_ctx=%d avail=%d pl_win=%d ep=%d\n",
+                                    steps, T, (int)mlen, plan.avail, pl_win, plan.ep);
+                        }
                     }
                 }
                 if (!got_lookup) {
@@ -1167,7 +1171,9 @@ private:
         for (int T : verify_widths) {
             if (T > max_verify_T_ && T != 1) continue;
             cudaGraphExec_t g = capture([&]() {
-                forward_target_body(T, T, true, false);
+                // T>=32 uses the cuBLAS BF16-TC path so weight reads do not scale
+                // with verify width (wide SAM windows need this).
+                forward_target_body(T, T, true, T > 16);
             });
             graph_verify_arr_[T] = g;
             graphs_.push_back(g);
@@ -1176,13 +1182,13 @@ private:
             graph_draft_ = capture([&]() { draft_body(); });
             graphs_.push_back(graph_draft_);
             for (int n = 1; n <= 16; ++n) {
-                cudaGraphExec_t g = capture([&]() { dflash_commit_body(n, d_taps_, false); });
+                cudaGraphExec_t g = capture([&]() { dflash_commit_body(n, d_taps_, n > 16); });
                 graph_commit_arr_[n] = g;
                 graphs_.push_back(g);
             }
             for (int n : {32, 64, 128}) {
                 if (n > max_verify_T_) continue;
-                cudaGraphExec_t g = capture([&]() { dflash_commit_body(n, d_taps_, false); });
+                cudaGraphExec_t g = capture([&]() { dflash_commit_body(n, d_taps_, true); });
                 graph_commit_arr_[n] = g;
                 graphs_.push_back(g);
             }
