@@ -34,6 +34,7 @@
 #include <thread>
 #include <memory>
 #include <type_traits>
+#include <sys/stat.h>
 
 #include "glimmer_format.hpp"
 #include "gguf_loader.hpp"
@@ -44,6 +45,8 @@
 #include "mmvq_smem.cuh"
 #include "mmvq_smem_v2.cuh"
 #include "kernels_glimmer.cuh"
+#include "exl3_loader.hpp"
+#include "exl3_kernels.cuh"
 
 namespace glimmer {
 
@@ -78,7 +81,41 @@ struct GMat {
     size_t nbytes = 0;
     bool is_bf16 = false;
     bool is_f32 = false;
+    // EXL3 (ExLlamaV3) quantized linear fields
+    bool is_exl3 = false;
+    const void* trel = nullptr; // const uint32_t* [K/16, Npad/16, words]
+    const void* suh = nullptr;  // const __half* [K]
+    const void* svh = nullptr;  // const __half* [Npad]
+    int Npad = 0;               // padded output width (multiple of 128)
+    int k_tiles = 0;            // K/16
+    int bits_mode = 0;          // 0: 2.5bpw frac, 1: 3.0bpw int, 2: 6.0bpw int
 };
+
+static int exl3_wnt_for(int Npad) { (void)Npad; return 8; }
+static int exl3_split_target() {
+    static int v = -1;
+    if (v < 0) {
+        const char* e = std::getenv("GLIMMER_EXL3_SPLIT_TARGET");
+        v = (e && *e) ? std::atoi(e) : 512;
+        if (v < 1) v = 1;
+    }
+    return v;
+}
+static int exl3_k_splits_for(int K, int Npad, int wnt) {
+    const int k_tiles = K / 16;
+    const int n_tile = wnt * 16;
+    const int nblocks = Npad / n_tile;
+    const int target = exl3_split_target();
+    int ks = (target + nblocks - 1) / nblocks;
+    if (ks < 1) ks = 1;
+    if (ks > 64) ks = 64;
+    if (ks > k_tiles) ks = k_tiles;
+    return ks;
+}
+static bool path_is_dir(const std::string& p) {
+    struct stat st;
+    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
 
 struct LayerWeights {
     GMat wq, wk, wv, wo, wgate;
@@ -134,6 +171,8 @@ public:
     Engine() = default;
     ~Engine() { shutdown(); }
 
+    void set_format_hint(const std::string& f) { format_override_ = f; }
+
     bool init(const std::string& model_path, const std::string& dflash_path,
               int max_seq, int max_verify_T, int pl_boost_ctx, int pl_boost_avail,
               std::string& err) {
@@ -148,6 +187,14 @@ public:
         if (max_verify_T_ < 16) max_verify_T_ = 16;
         if (max_verify_T_ > 128) max_verify_T_ = 128;
         if (max_seq_ < 2048) { err = "max_seq must be >= 2048"; return false; }
+
+        if (format_override_.empty() || format_override_ == "auto") {
+            format_ = path_is_dir(model_path) ? "exl3" : "gguf";
+        } else {
+            format_ = format_override_;
+        }
+        if (format_ != "gguf" && format_ != "exl3") { err = "unknown --format " + format_; return false; }
+        printf("Target format: %s\n", format_.c_str());
 
         if (!load_target()) return false;
         if (!dflash_path_.empty()) {
@@ -524,6 +571,16 @@ public:
 private:
     // ======================= state =======================
     std::string model_path_, dflash_path_;
+    std::string format_ = "gguf";
+    std::string format_override_;
+    std::unique_ptr<exl3::SafetensorsModel> exl3_model_;
+    __half* d_exl3_xh_ = nullptr;
+    float* d_exl3_partial_ = nullptr;
+    float* d_exl3_qnorm_f32_ = nullptr;
+    float* d_exl3_knorm_f32_ = nullptr;
+    size_t exl3_max_k_ = 0;
+    size_t exl3_max_npad_ = 0;
+    size_t exl3_max_partial_bytes_ = 0;
     bool use_mmvq_smem_ = true;
     bool prof_enabled_ = false;
     std::vector<std::pair<int, cudaEvent_t>> prof_events_;
@@ -754,7 +811,187 @@ private:
         return d;
     }
 
+    bool exl3_upload(const exl3::SafetensorsModel& m, const std::string& name,
+                     uint8_t* slab, size_t& cur, const void*& ptr_out, std::string& err) {
+        const exl3::TensorInfo* ti = m.find(name);
+        if (!ti) { err = "missing tensor " + name; return false; }
+        const size_t nb = (size_t)m.tensor_bytes(*ti);
+        std::vector<uint8_t> buf(nb);
+        if (!m.read(name, buf.data(), err)) return false;
+        uint8_t* dst = slab + cur;
+        if (nb) CUDA_CHECK(cudaMemcpy(dst, buf.data(), nb, cudaMemcpyHostToDevice));
+        cur += align256(nb);
+        ptr_out = dst;
+        return true;
+    }
+
+    bool exl3_make_gmat(const exl3::SafetensorsModel& m, const std::string& prefix, int expected_N,
+                        uint8_t* slab, size_t& cur, GMat& out, std::string& err) {
+        exl3::Exl3TensorSpec sp;
+        if (!exl3::describe_exl3_tensor(m, prefix, expected_N, sp, err)) return false;
+        const void* trel = nullptr;
+        const void* suh = nullptr;
+        const void* svh = nullptr;
+        if (!exl3_upload(m, prefix + ".trellis", slab, cur, trel, err)) return false;
+        if (!exl3_upload(m, prefix + ".suh", slab, cur, suh, err)) return false;
+        if (!exl3_upload(m, prefix + ".svh", slab, cur, svh, err)) return false;
+        out = GMat();
+        out.is_exl3 = true;
+        out.gtype = 0xEEEEu;
+        out.K = sp.K;
+        out.N = sp.N;
+        out.Npad = sp.Npad;
+        out.k_tiles = sp.k_tiles;
+        out.bits_mode = sp.bits_mode;
+        out.trel = trel;
+        out.suh = suh;
+        out.svh = svh;
+        const int wnt = exl3_wnt_for(sp.Npad);
+        const int ks = exl3_k_splits_for(sp.K, sp.Npad, wnt);
+        exl3_max_k_ = std::max(exl3_max_k_, (size_t)sp.K);
+        exl3_max_npad_ = std::max(exl3_max_npad_, (size_t)sp.Npad);
+        exl3_max_partial_bytes_ = std::max(exl3_max_partial_bytes_,
+                                           (size_t)ks * (size_t)128 * (size_t)sp.Npad * sizeof(float));
+        return true;
+    }
+
+    bool exl3_load_norm_f32(const exl3::SafetensorsModel& m, const std::string& name,
+                            bool add_one, const float*& out, std::string& err) {
+        const exl3::TensorInfo* ti = m.find(name);
+        if (!ti || ti->dtype != "BF16" || ti->shape.size() != 1 || (int)ti->shape[0] != HIDDEN_SIZE) {
+            err = "bad norm tensor " + name;
+            return false;
+        }
+        std::vector<uint8_t> raw((size_t)m.tensor_bytes(*ti));
+        if (!m.read(name, raw.data(), err)) return false;
+        std::vector<float> f(HIDDEN_SIZE);
+        for (int i = 0; i < HIDDEN_SIZE; ++i) {
+            uint16_t u = 0;
+            std::memcpy(&u, raw.data() + (size_t)i * 2, 2);
+            const uint32_t bits = (uint32_t)u << 16;
+            float v = 0.0f;
+            std::memcpy(&v, &bits, 4);
+            f[(size_t)i] = v + (add_one ? 1.0f : 0.0f);
+        }
+        float* d = reinterpret_cast<float*>(gpu_alloc((size_t)HIDDEN_SIZE * sizeof(float)));
+        CUDA_CHECK(cudaMemcpy(d, f.data(), (size_t)HIDDEN_SIZE * sizeof(float), cudaMemcpyHostToDevice));
+        out = d;
+        return true;
+    }
+
+    bool load_target_exl3() {
+        std::string err;
+        exl3_model_ = std::make_unique<exl3::SafetensorsModel>();
+        if (!exl3_model_->open_dir(model_path_, err)) {
+            fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return false;
+        }
+        exl3::Exl3ModelInfo mi;
+        if (!exl3::validate_muse_glimmer_exl3(*exl3_model_, mi, err)) {
+            fprintf(stderr, "ERROR: EXL3 validation failed: %s\n", err.c_str());
+            return false;
+        }
+        printf("Target EXL3: %s (%d tensors, %d language tensors, layer_bits=%.1f head_bits=%.1f, lang=%.2f GiB)\n",
+               model_path_.c_str(), mi.total_tensors, mi.lang_tensors, mi.layer_bits, mi.head_bits,
+               (double)mi.lang_bytes / 1073741824.0);
+        const auto& m = *exl3_model_;
+
+        // Compute GPU slab size for embed + lm_head + 52*8 linears' trellis/suh/svh.
+        size_t total = 0;
+        auto add_name = [&](const std::string& n) -> bool {
+            const exl3::TensorInfo* ti = m.find(n);
+            if (!ti) { err = "missing required tensor " + n; return false; }
+            total += align256((size_t)m.tensor_bytes(*ti));
+            return true;
+        };
+        if (!add_name("model.language_model.embed_tokens.weight")) { fprintf(stderr, "ERROR: %s\n", err.c_str()); return false; }
+        for (const char* s : {".trellis", ".suh", ".svh"}) {
+            if (!add_name(std::string("lm_head") + s)) { fprintf(stderr, "ERROR: %s\n", err.c_str()); return false; }
+        }
+        const char* const* lnames = exl3::exl3_layer_linear_names();
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            const std::string lp = exl3::exl3_layer_prefix(l);
+            for (int mi_ = 0; mi_ < 8; ++mi_) {
+                for (const char* s : {".trellis", ".suh", ".svh"}) {
+                    if (!add_name(lp + lnames[mi_] + s)) {
+                        fprintf(stderr, "ERROR: %s\n", err.c_str());
+                        return false;
+                    }
+                }
+            }
+        }
+        uint8_t* slab = reinterpret_cast<uint8_t*>(gpu_alloc(total));
+        size_t cur = 0;
+
+        // Embedding
+        const void* embed_ptr = nullptr;
+        if (!exl3_upload(m, "model.language_model.embed_tokens.weight", slab, cur, embed_ptr, err)) {
+            fprintf(stderr, "ERROR: loading embed_tokens: %s\n", err.c_str());
+            return false;
+        }
+        mw_.token_embd = GMat();
+        mw_.token_embd.ptr = reinterpret_cast<const uint8_t*>(embed_ptr);
+        mw_.token_embd.gtype = q4iq::GGML_TYPE_BF16;
+        mw_.token_embd.is_bf16 = true;
+        mw_.token_embd.K = HIDDEN_SIZE;
+        mw_.token_embd.N = VOCAB_SIZE;
+        mw_.token_embd.row_bytes = (size_t)HIDDEN_SIZE * 2;
+        mw_.token_embd.nbytes = (size_t)VOCAB_SIZE * HIDDEN_SIZE * 2;
+
+        // lm_head (6 bpw EXL3, padded N=202112)
+        if (!exl3_make_gmat(m, "lm_head", VOCAB_SIZE, slab, cur, mw_.output, err)) {
+            fprintf(stderr, "ERROR: loading lm_head: %s\n", err.c_str());
+            return false;
+        }
+        if (!exl3_load_norm_f32(m, "model.language_model.norm.weight", false, mw_.output_norm, err)) {
+            fprintf(stderr, "ERROR: %s\n", err.c_str());
+            return false;
+        }
+
+        // Shared weightless QK-norm weights: q scaled by qk_scale_factor (3.87), k by 1.0
+        {
+            std::vector<float> qn((size_t)HEAD_DIM, QK_SCALE_FACTOR);
+            std::vector<float> kn((size_t)HEAD_DIM, 1.0f);
+            d_exl3_qnorm_f32_ = reinterpret_cast<float*>(gpu_alloc((size_t)HEAD_DIM * sizeof(float)));
+            d_exl3_knorm_f32_ = reinterpret_cast<float*>(gpu_alloc((size_t)HEAD_DIM * sizeof(float)));
+            CUDA_CHECK(cudaMemcpy(d_exl3_qnorm_f32_, qn.data(), (size_t)HEAD_DIM * sizeof(float), cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpy(d_exl3_knorm_f32_, kn.data(), (size_t)HEAD_DIM * sizeof(float), cudaMemcpyHostToDevice));
+        }
+
+        const exl3::Exl3ArchDims dims;
+        GMat* lws[8] = {nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr};
+        for (int l = 0; l < NUM_LAYERS; ++l) {
+            const std::string lp = exl3::exl3_layer_prefix(l);
+            auto& lw = mw_.layers[l];
+            lws[0] = &lw.wq; lws[1] = &lw.wk; lws[2] = &lw.wv; lws[3] = &lw.wo;
+            lws[4] = &lw.wgate; lws[5] = &lw.mlp_gate; lws[6] = &lw.mlp_up; lws[7] = &lw.mlp_down;
+            for (int mi_ = 0; mi_ < 8; ++mi_) {
+                if (!exl3_make_gmat(m, lp + lnames[mi_], dims.N[mi_], slab, cur, *lws[mi_], err)) {
+                    fprintf(stderr, "ERROR: loading %s%s: %s\n", lp.c_str(), lnames[mi_], err.c_str());
+                    return false;
+                }
+            }
+            // Sandwich ("centered") norms: effective weight = stored BF16 + 1.0
+            if (!exl3_load_norm_f32(m, lp + "input_layernorm.weight", true, lw.attn_norm, err) ||
+                !exl3_load_norm_f32(m, lp + "post_attention_layernorm.weight", true, lw.post_attn_norm, err) ||
+                !exl3_load_norm_f32(m, lp + "pre_feedforward_layernorm.weight", true, lw.ffn_norm, err) ||
+                !exl3_load_norm_f32(m, lp + "post_feedforward_layernorm.weight", true, lw.post_ffn_norm, err)) {
+                fprintf(stderr, "ERROR: loading norms layer %d: %s\n", l, err.c_str());
+                return false;
+            }
+            lw.q_norm = d_exl3_qnorm_f32_;
+            lw.k_norm = d_exl3_knorm_f32_;
+        }
+        schedule_ = build_layer_schedule();
+        if (!validate_layer_schedule(schedule_)) { fprintf(stderr, "ERROR: layer schedule invalid\n"); return false; }
+        printf("Loaded EXL3 weights to GPU: %.2f GiB (scratch: max_k=%zu max_npad=%zu partial=%.1f MiB)\n",
+               (double)total / 1073741824.0, exl3_max_k_, exl3_max_npad_,
+               (double)exl3_max_partial_bytes_ / 1048576.0);
+        return true;
+    }
+
     bool load_target() {
+        if (format_ == "exl3") return load_target_exl3();
         auto gf_ptr = std::make_unique<GgufFile>();
         std::string err;
         if (!gf_ptr->open(model_path_, err)) { fprintf(stderr, "ERROR: %s\n", err.c_str()); return false; }
@@ -930,6 +1167,12 @@ private:
         wtile_elems_ = 12ULL * 1024 * 1024; // 24 MiB BF16 tile buffer for cuBLAS prefill path
         d_wtile_ = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(wtile_elems_ * sizeof(__nv_bfloat16)));
 
+        // EXL3 scratch (only when an EXL3 target was loaded)
+        if (exl3_max_k_ > 0 && exl3_max_partial_bytes_ > 0) {
+            d_exl3_xh_ = reinterpret_cast<__half*>(gpu_alloc((size_t)128 * exl3_max_k_ * sizeof(__half)));
+            d_exl3_partial_ = reinterpret_cast<float*>(gpu_alloc(exl3_max_partial_bytes_));
+        }
+
         if (has_df_) {
             d_df_x_ = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(DF_BLOCK_SIZE * H * sizeof(__nv_bfloat16)));
             d_df_h_ = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(DF_BLOCK_SIZE * H * sizeof(__nv_bfloat16)));
@@ -1069,8 +1312,59 @@ private:
         }
     }
 
+    // ---------------- EXL3 Tensor-Core matmul ----------------
+    // Y[B, N] = X[B, K] @ W_exl3 (input/output Hadamard + suh/svh fused in
+    // the kernel pipeline). M is processed in chunks of up to 128 rows; each
+    // chunk uses MT in {1,2,4,8} 16-row Tensor Core tiles and the same split-K
+    // partition for every token count.
+    void exl3_matmul(const GMat& W, const __nv_bfloat16* X, void* Y, int B, bool out_f32) {
+        const int N = W.N, Npad = W.Npad, K = W.K;
+        const int wnt = exl3_wnt_for(Npad);
+        const int ks = exl3_k_splits_for(K, Npad, wnt);
+        const int nblocks = Npad / (wnt * 16);
+        for (int off = 0; off < B; off += 128) {
+            const int bc = std::min(128, B - off);
+            const int mt = (bc <= 16) ? 1 : ((bc <= 32) ? 2 : ((bc <= 64) ? 4 : 8));
+            const int mpad = mt * 16;
+            const __nv_bfloat16* Xc = X + (size_t)off * K;
+            void* Yc = reinterpret_cast<void*>(
+                reinterpret_cast<char*>(Y) + (size_t)off * N * (out_f32 ? sizeof(float) : sizeof(__nv_bfloat16)));
+            const int had_tasks = bc * (K / 128);
+            const int had_blocks = std::min(128, std::max(1, (had_tasks + 7) / 8));
+            exl3k::k_exl3_input_had<<<dim3((unsigned)had_blocks), 256, 0, stream_>>>(
+                Xc, reinterpret_cast<const __half*>(W.suh), d_exl3_xh_, bc, mpad, K);
+            auto launch_gemm = [&](auto mode_tag, auto mt_tag, auto wnt_tag) {
+                constexpr int MODE = decltype(mode_tag)::value;
+                constexpr int MT = decltype(mt_tag)::value;
+                constexpr int WNT = decltype(wnt_tag)::value;
+                exl3k::k_exl3_gemm<MODE, MT, WNT><<<dim3((unsigned)nblocks, (unsigned)ks), WNT * 32, 0, stream_>>>(
+                    d_exl3_xh_, reinterpret_cast<const uint32_t*>(W.trel), d_exl3_partial_,
+                    K, Npad, ks, K / 16);
+            };
+            auto dispatch_mt = [&](auto mode_tag) {
+                if (mt == 1) launch_gemm(mode_tag, std::integral_constant<int, 1>{}, std::integral_constant<int, 8>{});
+                else if (mt == 2) launch_gemm(mode_tag, std::integral_constant<int, 2>{}, std::integral_constant<int, 8>{});
+                else if (mt == 4) launch_gemm(mode_tag, std::integral_constant<int, 4>{}, std::integral_constant<int, 8>{});
+                else launch_gemm(mode_tag, std::integral_constant<int, 8>{}, std::integral_constant<int, 8>{});
+            };
+            if (W.bits_mode == 0) dispatch_mt(std::integral_constant<int, 0>{});
+            else if (W.bits_mode == 1) dispatch_mt(std::integral_constant<int, 1>{});
+            else dispatch_mt(std::integral_constant<int, 2>{});
+            dim3 gep((unsigned)(Npad / 128), (unsigned)bc);
+            if (out_f32)
+                exl3k::k_exl3_epilogue<true><<<gep, 32, 0, stream_>>>(
+                    d_exl3_partial_, ks, mpad, N, Npad,
+                    reinterpret_cast<const __half*>(W.svh), Yc);
+            else
+                exl3k::k_exl3_epilogue<false><<<gep, 32, 0, stream_>>>(
+                    d_exl3_partial_, ks, mpad, N, Npad,
+                    reinterpret_cast<const __half*>(W.svh), Yc);
+        }
+    }
+
     // Matmul with X already quantized into d_q8p_ (see quantize_x_q8p).
     void matmul_preq(const GMat& W, const __nv_bfloat16* X, void* Y, int B, bool out_f32, cudaStream_t st = nullptr) {
+        if (W.is_exl3) { exl3_matmul(W, X, Y, B, out_f32); return; }
         if (use_mmvq_smem_ && B > 1 && (W.K % 256) == 0 && !W.is_bf16 && !W.is_f32 &&
             mmvq_v2_supported(W.gtype)) {
             launch_mmvq_smem2(W, X, Y, B, out_f32, true, st);
@@ -1184,6 +1478,7 @@ private:
     // Universal dispatcher: Y[B,N] = W[N,K] @ X[B,K]^T.
     // allow_tc=false avoids cuBLAS (used inside CUDA graphs / decode).
     void matmul(const GMat& W, const __nv_bfloat16* X, void* Y, int B, bool out_f32, bool allow_tc = true) {
+        if (W.is_exl3) { exl3_matmul(W, X, Y, B, out_f32); return; }
         // Phase 2: unified exact MMVQ with shared-memory X_q8 staging.
         // Used for decode/verify graphs (allow_tc=false: no cuBLAS) and for
         // any B <= 16; wide prefill (B > 16, allow_tc=true) keeps the
@@ -1647,7 +1942,7 @@ static void print_result_line(const char* tag, const glimmer::GenResult& r) {
 
 int main(int argc, char** argv) {
     std::string model_path, dflash_path, mode = "hybrid-both", ids_str, ids_file, stop_str = "200001,200008";
-    std::string dump_logits;
+    std::string dump_logits, format = "auto";
     int max_seq = 32768;
     int max_new = 128;
     int max_verify_T = 128;
@@ -1671,11 +1966,13 @@ int main(int argc, char** argv) {
         else if (a == "--pl-boost-avail") pl_boost_avail = std::stoi(next());
         else if (a == "--dump-logits") dump_logits = next();
         else if (a == "--profile") profile_reps = std::stoi(next());
+        else if (a == "--format") format = next();
         else if (a == "--quiet") quiet = true;
         else if (a == "--help" || a == "-h") {
             printf("Usage: glimmer_fast_iq --model MUSE.gguf [--dflash DFLASH.gguf] [--mode nospec|dflash2|hybrid|hybrid-both]\n"
                    "       [--ids CSV | --ids-file FILE] [--max-new N] [--max-seq N] [--stop-ids CSV]\n"
                    "       [--max-verify-t 128] [--pl-boost-ctx 17] [--pl-boost-avail 256] [--dump-logits FILE]\n");
+            printf("       [--format auto|gguf|exl3] (auto: directory -> exl3 safetensors, file -> gguf)\n");
             return 0;
         } else {
             fprintf(stderr, "Unknown argument %s\n", a.c_str());
@@ -1697,6 +1994,7 @@ int main(int argc, char** argv) {
     }
 
     glimmer::Engine eng;
+    eng.set_format_hint(format);
     std::string err;
     if (!eng.init(model_path, dflash_path, max_seq, max_verify_T, pl_boost_ctx, pl_boost_avail, err)) {
         fprintf(stderr, "ERROR: init failed: %s\n", err.c_str());
