@@ -225,6 +225,7 @@ public:
         }
 
         int pl_win = 8;
+        int lookup_cap = max_verify_T_;
         int steps = 0;
         int total_acc = 0;
         double tdec0 = now_sec();
@@ -246,7 +247,10 @@ public:
                     WideWindowConfig cfg;
                     cfg.pl_boost_ctx = pl_boost_ctx_;
                     cfg.pl_boost_avail = pl_boost_avail_;
-                    cfg.max_verify_T = max_verify_T_;
+                    // Adaptive cap: after a short lookup acceptance, do not
+                    // immediately re-pay a 64/128-token verify window; grow
+                    // back after a full-width accept. (Keeps 0-DIFF numerics.)
+                    cfg.max_verify_T = std::min(max_verify_T_, lookup_cap);
                     VerifyPlan plan = plan_lookup_verify(
                         ep, (ep == SamLookup::NONE) ? -1 : (int)mlen,
                         (int)hist.size(), rem_new, cur_pos_, max_seq_, pl_win, cfg);
@@ -335,6 +339,8 @@ public:
             }
             if (lookup_used) {
                 pl_win = adapt_pl_win_after_step(pl_win, T, n_acc, true, max_verify_T_);
+                if (n_acc == T) lookup_cap = max_verify_T_;
+                else lookup_cap = std::max(16, std::min(max_verify_T_, n_acc + 16));
             } else {
                 pl_win = 8;
             }
