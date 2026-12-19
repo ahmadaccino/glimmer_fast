@@ -218,7 +218,7 @@ public:
 
         int pl_win = 8;
         int steps = 0;
-        int total_acc = 1;
+        int total_acc = 0;
         double tdec0 = now_sec();
         int64_t draft_blk[256];
         int64_t verify_ids[256];
