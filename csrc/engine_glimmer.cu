@@ -41,6 +41,8 @@
 #include "sam_lookup.hpp"
 #include "layer_schedule.hpp"
 #include "quant_matvec.cuh"
+#include "mmvq_smem.cuh"
+#include "mmvq_smem_v2.cuh"
 #include "kernels_glimmer.cuh"
 
 namespace glimmer {
@@ -157,6 +159,8 @@ public:
         CUBLAS_CHECK(cublasSetStream(cublas_, stream_));
 
         allocate_caches_and_scratch();
+        use_mmvq_smem_ = (std::getenv("GLIMMER_NO_SMEM_MMVQ") == nullptr);
+        prof_enabled_ = (std::getenv("GLIMMER_PROF") != nullptr);
         warmup();
         capture_graphs();
         {
@@ -390,8 +394,131 @@ public:
     int max_verify_T() const { return max_verify_T_; }
 
 private:
+    // ======================= profiling =======================
+public:
+    enum ProfSlot {
+        PS_EMBED = 0, PS_QKVG, PS_ROPEKV, PS_ATTN, PS_ATTNO, PS_ANORM,
+        PS_MLPGU, PS_MLPACT, PS_MLPDOWN, PS_FFNNORM, PS_FINALNORM, PS_LMH, PS_ARGMAX,
+        PS_WQ = 13, PS_WK, PS_WV, PS_WGATE, PS_MLPGATE, PS_MLPUP, PS_WO,
+        PS_DF_EMBED = 20, PS_DF_ACONV, PS_DF_QKV, PS_DF_ROPE, PS_DF_ATTN, PS_DF_WO, PS_DF_FCONV,
+        PS_DF_GU, PS_DF_ACT, PS_DF_DOWN, PS_DF_FNORM, PS_DF_LMH, PS_DF_TOPK, PS_DF_SEL,
+        PS_CM_FC = 40, PS_CM_KV,
+        PS_NUM = 48
+    };
+    static const char* prof_slot_name(int s) {
+        static const char* names[PS_NUM] = {
+            "target.embed+anorm", "target.qkvg_mm", "target.rope+kvstore", "target.attn",
+            "target.wo+gate_mul", "target.attn_ffn_norm", "target.mlp_gate_up", "target.silu_mul",
+            "target.mlp_down", "target.post_ffn_norm", "target.final_norm", "target.lm_head",
+            "target.argmax",
+            "target.wq_mm", "target.wk_mm", "target.wv_mm", "target.wgate_mm",
+            "target.mlp_gate_mm", "target.mlp_up_mm", "target.wo_mm",
+            "df.embed", "df.aconv_proj+conv", "df.qkv_mm", "df.qk_rope", "df.attn", "df.wo+conv",
+            "df.fnorm+conv", "df.gate_up", "df.silu", "df.down+conv+add", "df.final_norm",
+            "df.lm_head", "df.topk16", "df.selector",
+            nullptr,
+            "commit.fc", "commit.kv"
+        };
+        if (s < 0 || s >= PS_NUM || !names[s]) return "other";
+        return names[s];
+    }
+    void prof_mark(int slot) {
+        if (!prof_enabled_) return;
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreate(&ev) != cudaSuccess) return;
+        cudaEventRecord(ev, stream_);
+        prof_events_.push_back({slot, ev});
+    }
+    void prof_reset() {
+        for (auto& p : prof_events_) if (p.second) cudaEventDestroy(p.second);
+        prof_events_.clear();
+    }
+    void prof_dump(const char* label, int reps) {
+        if (prof_events_.empty()) return;
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        double sum[PS_NUM];
+        for (int i = 0; i < PS_NUM; ++i) sum[i] = 0.0;
+        for (size_t i = 1; i < prof_events_.size(); ++i) {
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, prof_events_[i - 1].second, prof_events_[i].second) == cudaSuccess) {
+                const int s = prof_events_[i].first;
+                if (s >= 0 && s < PS_NUM) sum[s] += ms;
+            }
+        }
+        double total = 0.0;
+        for (int i = 0; i < PS_NUM; ++i) total += sum[i];
+        printf("[PROF] %s: total=%.3f ms/rep (reps=%d)\n", label, total / reps, reps);
+        for (int i = 0; i < PS_NUM; ++i) {
+            if (sum[i] > 0.0) printf("[PROF]   %-24s %8.3f ms/rep (%5.1f%%)\n", prof_slot_name(i), sum[i] / reps,
+                                      total > 0 ? 100.0 * sum[i] / total : 0.0);
+        }
+        prof_reset();
+    }
+    double time_graph(cudaGraphExec_t g, int reps, bool is_draft = false, bool body_fallback_t1 = false,
+                      int fallback_T = 1, int commit_n = 0) {
+        cudaEvent_t e0 = nullptr, e1 = nullptr;
+        CUDA_CHECK(cudaEventCreate(&e0)); CUDA_CHECK(cudaEventCreate(&e1));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        CUDA_CHECK(cudaEventRecord(e0, stream_));
+        for (int i = 0; i < reps; ++i) {
+            if (g) CUDA_CHECK(cudaGraphLaunch(g, stream_));
+            else if (is_draft) draft_body();
+            else if (commit_n > 0) dflash_commit_body(commit_n, d_taps_, false);
+            else forward_target_body(fallback_T, fallback_T, true, false);
+        }
+        CUDA_CHECK(cudaEventRecord(e1, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        float ms = 0.0f;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, e0, e1));
+        CUDA_CHECK(cudaEventDestroy(e0)); CUDA_CHECK(cudaEventDestroy(e1));
+        return (double)ms / reps;
+    }
+    void run_profile(int reps) {
+        if (reps < 1) reps = 1;
+        int zero = 0;
+        CUDA_CHECK(cudaMemcpyAsync(d_pos_base_, &zero, sizeof(int), cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaMemcpyAsync(d_ctx_len_, &zero, sizeof(int), cudaMemcpyHostToDevice, stream_));
+        CUDA_CHECK(cudaStreamSynchronize(stream_));
+        printf("[PROF] smem_mmvq=%d reps=%d\n", use_mmvq_smem_ ? 1 : 0, reps);
+        for (int T : {1, 16, 32, 64, 128}) {
+            if (T > max_verify_T_ && T != 1) continue;
+            cudaGraphExec_t g = graph_verify_arr_[T];
+            double ms = time_graph(g, reps, false, true, T);
+            printf("[PROF] verify T=%3d : %8.3f ms/step  (%.1f tok/s if 1 tok, %.1f tok/s at T)\n",
+                   T, ms, 1000.0 / ms, 1000.0 * T / ms);
+        }
+        if (has_df_) {
+            double ms = time_graph(graph_draft_, reps, true);
+            printf("[PROF] draft block  : %8.3f ms/step\n", ms);
+            for (int n : {1, 4, 8, 16}) {
+                cudaGraphExec_t g = graph_commit_arr_[n];
+                double cms = time_graph(g, reps, false, false, 1, n);
+                printf("[PROF] commit n=%2d  : %8.3f ms/step\n", n, cms);
+            }
+        }
+        // Detailed sub-phase breakdown (direct body launches, same kernels as graphs).
+        prof_enabled_ = true;
+        prof_reset();
+        for (int i = 0; i < reps; ++i) forward_target_body(1, 1, true, false);
+        prof_dump("verify T=1 body", reps);
+        for (int i = 0; i < reps; ++i) forward_target_body(16, 16, true, false);
+        prof_dump("verify T=16 body", reps);
+        if (has_df_) {
+            for (int i = 0; i < reps; ++i) draft_body();
+            prof_dump("draft body (B=16)", reps);
+            for (int i = 0; i < reps; ++i) dflash_commit_body(16, d_taps_, false);
+            prof_dump("commit body (n=16)", reps);
+        }
+        prof_enabled_ = false;
+        prof_reset();
+    }
+
+private:
     // ======================= state =======================
     std::string model_path_, dflash_path_;
+    bool use_mmvq_smem_ = true;
+    bool prof_enabled_ = false;
+    std::vector<std::pair<int, cudaEvent_t>> prof_events_;
     int max_seq_ = 32768;
     int max_verify_T_ = 128;
     int prefill_chunk_ = 512;
@@ -468,6 +595,7 @@ private:
     int64_t* d_anchor_ = nullptr;
     int64_t* d_draft_block_ = nullptr;
     q4iq::block_q8_1* d_q8_ = nullptr;
+    uint8_t* d_q8p_ = nullptr;
     __nv_bfloat16* d_wtile_ = nullptr;
     size_t wtile_elems_ = 0;
 
@@ -785,8 +913,9 @@ private:
         d_anchor_ = reinterpret_cast<int64_t*>(gpu_alloc(sizeof(int64_t)));
         d_draft_block_ = reinterpret_cast<int64_t*>(gpu_alloc(DF_BLOCK_SIZE * sizeof(int64_t)));
 
-        const size_t q8_blocks = (size_t)16 * (DF_FC_IN_DIM / 32);
+        const size_t q8_blocks = (size_t)MAX_B_ * (DF_FC_IN_DIM / 32);
         d_q8_ = reinterpret_cast<q4iq::block_q8_1*>(gpu_alloc(q8_blocks * sizeof(q4iq::block_q8_1)));
+        d_q8p_ = reinterpret_cast<uint8_t*>(gpu_alloc(q8_blocks * Q8PAD_BYTES));
         wtile_elems_ = 12ULL * 1024 * 1024; // 24 MiB BF16 tile buffer for cuBLAS prefill path
         d_wtile_ = reinterpret_cast<__nv_bfloat16*>(gpu_alloc(wtile_elems_ * sizeof(__nv_bfloat16)));
 
@@ -817,6 +946,106 @@ private:
             d_df_ctx_h_ = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)MAX_B_ * H * sizeof(__nv_bfloat16)));
             d_df_kctx_ = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)MAX_B_ * DF_KV_DIM * sizeof(__nv_bfloat16)));
             d_df_vctx_ = reinterpret_cast<__nv_bfloat16*>(gpu_alloc((size_t)MAX_B_ * DF_KV_DIM * sizeof(__nv_bfloat16)));
+        }
+    }
+
+    // ======================= exact smem MMVQ =======================
+    static bool mmvq_smem_supported(uint32_t gt) {
+        switch (gt) {
+            case q4iq::GGML_TYPE_Q8_0: case q4iq::GGML_TYPE_Q4_0:
+            case q4iq::GGML_TYPE_IQ4_NL: case q4iq::GGML_TYPE_IQ4_XS:
+            case q4iq::GGML_TYPE_Q4_K: case q4iq::GGML_TYPE_Q5_K: case q4iq::GGML_TYPE_Q6_K:
+            case q4iq::GGML_TYPE_IQ3_S: case q4iq::GGML_TYPE_IQ3_XXS:
+            case q4iq::GGML_TYPE_IQ2_S: case q4iq::GGML_TYPE_IQ2_XS:
+            case q4iq::GGML_TYPE_IQ2_XXS: case q4iq::GGML_TYPE_IQ1_M: return true;
+            default: return false;
+        }
+    }
+    static bool mmvq_v2_supported(uint32_t gt) {
+        switch (gt) {
+            case q4iq::GGML_TYPE_Q8_0: case q4iq::GGML_TYPE_Q4_0:
+            case q4iq::GGML_TYPE_IQ4_XS:
+            case q4iq::GGML_TYPE_Q4_K: case q4iq::GGML_TYPE_Q5_K: case q4iq::GGML_TYPE_Q6_K:
+            case q4iq::GGML_TYPE_IQ3_S: case q4iq::GGML_TYPE_IQ3_XXS:
+            case q4iq::GGML_TYPE_IQ2_S: return true;
+            default: return false;
+        }
+    }
+    void launch_mmvq_smem2(const GMat& W, const __nv_bfloat16* X, void* Y, int B, bool out_f32) {
+        const int K = W.K, N = W.N;
+        k_quantize_bf16_to_q8_pad<<<dim3((unsigned)B, (unsigned)(K / 128)), 128, 0, stream_>>>(
+            X, d_q8p_, K);
+        const int n_blks = K >> 5;
+        for (int off = 0; off < B; off += 16) {
+            const int bc = std::min(16, B - off);
+            const int bmax = (bc <= 1) ? 1 : ((bc <= 8) ? 8 : 16);
+            const int rl = (bmax == 1) ? 1 : 2;
+            const uint8_t* xq = d_q8p_ + (size_t)off * n_blks * Q8PAD_BYTES;
+            void* Yc = reinterpret_cast<void*>(
+                reinterpret_cast<char*>(Y) + (size_t)off * N * (out_f32 ? sizeof(float) : sizeof(__nv_bfloat16)));
+            auto launch = [&](auto gt_tag) {
+                constexpr int GT = decltype(gt_tag)::value;
+                if (bmax == 1) {
+                    const int grid = (N + 32 - 1) / 32;
+                    k_mmvq_smem2<GT, 1, 1><<<grid, 256, 0, stream_>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
+                } else if (bmax == 8) {
+                    const int grid = (N + 64 - 1) / 64;
+                    k_mmvq_smem2<GT, 8, 2><<<grid, 256, 0, stream_>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
+                } else {
+                    const int grid = (N + 64 - 1) / 64;
+                    k_mmvq_smem2<GT, 16, 2><<<grid, 256, 0, stream_>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
+                }
+            };
+            switch (W.gtype) {
+                case q4iq::GGML_TYPE_Q8_0:    launch(std::integral_constant<int, q4iq::GGML_TYPE_Q8_0>{});    break;
+                case q4iq::GGML_TYPE_Q4_0:    launch(std::integral_constant<int, q4iq::GGML_TYPE_Q4_0>{});    break;
+                case q4iq::GGML_TYPE_IQ4_XS:  launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ4_XS>{});  break;
+                case q4iq::GGML_TYPE_Q4_K:    launch(std::integral_constant<int, q4iq::GGML_TYPE_Q4_K>{});    break;
+                case q4iq::GGML_TYPE_Q5_K:    launch(std::integral_constant<int, q4iq::GGML_TYPE_Q5_K>{});    break;
+                case q4iq::GGML_TYPE_Q6_K:    launch(std::integral_constant<int, q4iq::GGML_TYPE_Q6_K>{});    break;
+                case q4iq::GGML_TYPE_IQ3_S:   launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ3_S>{});   break;
+                case q4iq::GGML_TYPE_IQ3_XXS: launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ3_XXS>{}); break;
+                case q4iq::GGML_TYPE_IQ2_S:   launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ2_S>{});   break;
+                default: break;
+            }
+        }
+    }
+    void launch_mmvq_smem(const GMat& W, const __nv_bfloat16* X, void* Y, int B, bool out_f32) {
+        const int K = W.K, N = W.N;
+        q4iq::k_quantize_bf16_to_q8_1<<<dim3((unsigned)B, (unsigned)(K / 128)), 128, 0, stream_>>>(X, d_q8_, K);
+        const int grid = (N + MMVQ_ROWS_PER_BLOCK - 1) / MMVQ_ROWS_PER_BLOCK;
+        for (int off = 0; off < B; off += 16) {
+            const int bc = std::min(16, B - off);
+            const int bmax = (bc <= 1) ? 1 : ((bc <= 8) ? 8 : 16);
+            const q4iq::block_q8_1* xq = d_q8_ + (size_t)off * (K / 32);
+            void* Yc = reinterpret_cast<void*>(
+                reinterpret_cast<char*>(Y) + (size_t)off * N * (out_f32 ? sizeof(float) : sizeof(__nv_bfloat16)));
+            auto launch = [&](auto gt_tag) {
+                constexpr int GT = decltype(gt_tag)::value;
+                if (bmax == 1) {
+                    k_mmvq_smem<GT, 1><<<grid, 256, 0, stream_>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
+                } else if (bmax == 8) {
+                    k_mmvq_smem<GT, 8><<<grid, 256, 0, stream_>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
+                } else {
+                    k_mmvq_smem<GT, 16><<<grid, 256, 0, stream_>>>(W.ptr, xq, Yc, N, K, W.row_bytes, bc, out_f32 ? 1 : 0);
+                }
+            };
+            switch (W.gtype) {
+                case q4iq::GGML_TYPE_Q8_0:    launch(std::integral_constant<int, q4iq::GGML_TYPE_Q8_0>{});    break;
+                case q4iq::GGML_TYPE_Q4_0:    launch(std::integral_constant<int, q4iq::GGML_TYPE_Q4_0>{});    break;
+                case q4iq::GGML_TYPE_IQ4_NL:  launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ4_NL>{});  break;
+                case q4iq::GGML_TYPE_IQ4_XS:  launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ4_XS>{});  break;
+                case q4iq::GGML_TYPE_Q4_K:    launch(std::integral_constant<int, q4iq::GGML_TYPE_Q4_K>{});    break;
+                case q4iq::GGML_TYPE_Q5_K:    launch(std::integral_constant<int, q4iq::GGML_TYPE_Q5_K>{});    break;
+                case q4iq::GGML_TYPE_Q6_K:    launch(std::integral_constant<int, q4iq::GGML_TYPE_Q6_K>{});    break;
+                case q4iq::GGML_TYPE_IQ3_S:   launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ3_S>{});   break;
+                case q4iq::GGML_TYPE_IQ3_XXS: launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ3_XXS>{}); break;
+                case q4iq::GGML_TYPE_IQ2_S:   launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ2_S>{});   break;
+                case q4iq::GGML_TYPE_IQ2_XS:  launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ2_XS>{});  break;
+                case q4iq::GGML_TYPE_IQ2_XXS: launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ2_XXS>{}); break;
+                case q4iq::GGML_TYPE_IQ1_M:   launch(std::integral_constant<int, q4iq::GGML_TYPE_IQ1_M>{});   break;
+                default: break;
+            }
         }
     }
 
@@ -911,6 +1140,16 @@ private:
     // Universal dispatcher: Y[B,N] = W[N,K] @ X[B,K]^T.
     // allow_tc=false avoids cuBLAS (used inside CUDA graphs / decode).
     void matmul(const GMat& W, const __nv_bfloat16* X, void* Y, int B, bool out_f32, bool allow_tc = true) {
+        // Phase 2: unified exact MMVQ with shared-memory X_q8 staging.
+        // Used for decode/verify graphs (allow_tc=false: no cuBLAS) and for
+        // any B <= 16; wide prefill (B > 16, allow_tc=true) keeps the
+        // dequant-tile + cuBLAS BF16-TC path.
+        if (use_mmvq_smem_ && B > 0 && (W.K % 256) == 0 && !W.is_bf16 && !W.is_f32 &&
+            mmvq_smem_supported(W.gtype) && (B <= 16 || !allow_tc)) {
+            if (mmvq_v2_supported(W.gtype)) launch_mmvq_smem2(W, X, Y, B, out_f32);
+            else launch_mmvq_smem(W, X, Y, B, out_f32);
+            return;
+        }
         if (B <= 16 || !allow_tc) {
             for (int off = 0; off < B; off += 16) {
                 const int bc = std::min(16, B - off);
@@ -961,13 +1200,18 @@ private:
 
     void forward_target_body(int B, int logits_rows, bool capture_taps, bool allow_tc) {
         embed_target(B);
+        prof_mark(PS_EMBED);
         for (int l = 0; l < NUM_LAYERS; ++l) {
             const auto& lw = mw_.layers[l];
             k_rmsnorm<true, false><<<B, 256, 0, stream_>>>(d_x_, lw.attn_norm, d_h_, B, HIDDEN_SIZE, RMS_NORM_EPS);
             matmul(lw.wq, d_h_, d_q_raw_, B, false, allow_tc);
+            prof_mark(PS_WQ);
             matmul(lw.wk, d_h_, d_k_raw_, B, false, allow_tc);
+            prof_mark(PS_WK);
             matmul(lw.wv, d_h_, d_v_raw_, B, false, allow_tc);
+            prof_mark(PS_WV);
             matmul(lw.wgate, d_h_, d_gate_, B, false, allow_tc);
+            prof_mark(PS_WGATE);
             const int apply_rope = layer_has_rope(l) ? 1 : 0;
             k_qknorm_rope<<<dim3((unsigned)B, NUM_Q_HEADS), 128, 0, stream_>>>(
                 d_q_raw_, lw.q_norm, d_qn_, d_pos_base_, 0, B, NUM_Q_HEADS, apply_rope, ROPE_THETA, RMS_NORM_EPS);
@@ -975,26 +1219,35 @@ private:
                 d_k_raw_, lw.k_norm, d_kn_, d_pos_base_, 0, B, NUM_KV_HEADS, apply_rope, ROPE_THETA, RMS_NORM_EPS);
             k_store_kv_cache<<<B, 256, 0, stream_>>>(
                 d_kn_, d_v_raw_, k_cache_layer(l), v_cache_layer(l), d_pos_base_, B);
+            prof_mark(PS_ROPEKV);
             k_attn_target<<<dim3(NUM_Q_HEADS, (unsigned)B), 128, 0, stream_>>>(
                 d_qn_, k_cache_layer(l), v_cache_layer(l), d_attn_, d_pos_base_, 0, B,
                 is_swa_layer(l) ? 1 : 0, SLIDING_WINDOW);
+            prof_mark(PS_ATTN);
             k_sigmoid_mul_inplace<<<(B * Q_DIM + 255) / 256, 256, 0, stream_>>>(d_attn_, d_gate_, B * Q_DIM);
             matmul(lw.wo, d_attn_, d_attn_o_, B, false, allow_tc);
+            prof_mark(PS_WO);
             k_rmsnorm<true, true><<<B, 256, 0, stream_>>>(
                 d_attn_o_, lw.post_attn_norm, d_x_, B, HIDDEN_SIZE, POST_NORM_EPS);
             k_rmsnorm<true, false><<<B, 256, 0, stream_>>>(
                 d_x_, lw.ffn_norm, d_h_, B, HIDDEN_SIZE, RMS_NORM_EPS);
+            prof_mark(PS_ANORM);
             matmul(lw.mlp_gate, d_h_, d_mlp_gate_, B, false, allow_tc);
+            prof_mark(PS_MLPGATE);
             matmul(lw.mlp_up, d_h_, d_mlp_up_, B, false, allow_tc);
+            prof_mark(PS_MLPUP);
             k_silu_mul<<<(B * INTERMEDIATE + 255) / 256, 256, 0, stream_>>>(
                 d_mlp_act_, d_mlp_gate_, d_mlp_up_, B * INTERMEDIATE);
+            prof_mark(PS_MLPACT);
             matmul(lw.mlp_down, d_mlp_act_, d_mlp_down_, B, false, allow_tc);
+            prof_mark(PS_MLPDOWN);
             k_rmsnorm<true, true><<<B, 256, 0, stream_>>>(
                 d_mlp_down_, lw.post_ffn_norm, d_x_, B, HIDDEN_SIZE, POST_NORM_EPS);
             const int tap = tap_index_for_layer(l);
             if (tap >= 0 && capture_taps) {
                 k_capture_tap<<<B, 256, 0, stream_>>>(d_x_, d_taps_, B, HIDDEN_SIZE, tap);
             }
+            prof_mark(PS_FFNNORM);
         }
         if (logits_rows > 0) {
             const __nv_bfloat16* xlog = nullptr;
@@ -1007,13 +1260,16 @@ private:
                     d_x_ + (size_t)(B - 1) * HIDDEN_SIZE, mw_.output_norm, d_xn_, 1, HIDDEN_SIZE, RMS_NORM_EPS);
                 xlog = d_xn_; blog = 1;
             }
+            prof_mark(PS_FINALNORM);
             // Keep the lm-head on the exact direct MMVQ path for all verify
             // widths: a cuBLAS-captured FP32-output GEMM inside verify graphs
             // produced token diffs at T=32 (parity gate). Layer projections
             // still use BF16-TC tiles for wide prefill/verify.
             matmul(mw_.output, xlog, d_logits_, blog, true, false);
+            prof_mark(PS_LMH);
             k_softcap_argmax<<<blog, 1024, 0, stream_>>>(
                 d_logits_, d_out_ids_, nullptr, blog, VOCAB_SIZE, LOGIT_SCALE, LOGIT_SOFTCAP);
+            prof_mark(PS_ARGMAX);
         }
     }
 
@@ -1043,6 +1299,7 @@ private:
             case q4iq::GGML_TYPE_IQ1_M:   launch_embed(std::integral_constant<int, q4iq::GGML_TYPE_IQ1_M>{});   break;
             default: fprintf(stderr, "Unsupported token_embd type %u\n", E.gtype); std::exit(1);
         }
+        prof_mark(PS_DF_EMBED);
 
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
             const auto& lw = dw_.layers[l];
@@ -1051,49 +1308,63 @@ private:
             matmul(lw.aconv_proj, d_df_h_, d_df_ac_, DF_BLOCK_SIZE, false, false);
             k_dflash_grouped_conv<<<DF_BLOCK_SIZE, 256, 0, stream_>>>(
                 d_df_h_, d_df_ac_, lw.aconv_base, d_df_c1_, DF_BLOCK_SIZE, 0);
+            prof_mark(PS_DF_ACONV);
             matmul(lw.wq, d_df_c1_, d_df_qraw_, DF_BLOCK_SIZE, false, false);
             matmul(lw.wk, d_df_c1_, d_df_kraw_, DF_BLOCK_SIZE, false, false);
             matmul(lw.wv, d_df_c1_, d_df_vraw_, DF_BLOCK_SIZE, false, false);
+            prof_mark(PS_DF_QKV);
             k_qknorm_rope<<<dim3(DF_BLOCK_SIZE, DF_NUM_Q_HEADS), 128, 0, stream_>>>(
                 d_df_qraw_, lw.q_norm, d_df_qrot_, d_ctx_len_, 0, DF_BLOCK_SIZE, DF_NUM_Q_HEADS, 1, DF_ROPE_THETA, DF_RMS_NORM_EPS);
             k_qknorm_rope<<<dim3(DF_BLOCK_SIZE, DF_NUM_KV_HEADS), 128, 0, stream_>>>(
                 d_df_kraw_, lw.k_norm, d_df_krot_, d_ctx_len_, 0, DF_BLOCK_SIZE, DF_NUM_KV_HEADS, 1, DF_ROPE_THETA, DF_RMS_NORM_EPS);
+            prof_mark(PS_DF_ROPE);
             k_attn_dflash<<<dim3(DF_NUM_Q_HEADS, DF_BLOCK_SIZE), 128, 0, stream_>>>(
                 d_df_qrot_, d_df_krot_, d_df_vraw_, df_k_cache_layer(l), df_v_cache_layer(l),
                 d_df_attn_, d_ctx_len_, 0);
+            prof_mark(PS_DF_ATTN);
             matmul(lw.wo, d_df_attn_, d_df_o_, DF_BLOCK_SIZE, false, false);
             k_dflash_grouped_conv<<<DF_BLOCK_SIZE, 256, 0, stream_>>>(
                 d_df_o_, d_df_ac_, lw.aconv_base, d_df_c1b_, DF_BLOCK_SIZE, 1);
             k_add_bf16_inplace<<<(DF_BLOCK_SIZE * DF_HIDDEN_SIZE + 255) / 256, 256, 0, stream_>>>(
                 d_df_x_, d_df_c1b_, DF_BLOCK_SIZE * DF_HIDDEN_SIZE);
+            prof_mark(PS_DF_WO);
             k_rmsnorm<true, false><<<DF_BLOCK_SIZE, 256, 0, stream_>>>(
                 d_df_x_, lw.ffn_norm, d_df_h_, DF_BLOCK_SIZE, DF_HIDDEN_SIZE, DF_RMS_NORM_EPS);
             matmul(lw.fconv_proj, d_df_h_, d_df_mc_, DF_BLOCK_SIZE, false, false);
             k_dflash_grouped_conv<<<DF_BLOCK_SIZE, 256, 0, stream_>>>(
                 d_df_h_, d_df_mc_, lw.fconv_base, d_df_c2_, DF_BLOCK_SIZE, 0);
+            prof_mark(PS_DF_FCONV);
             matmul(lw.wgate, d_df_c2_, d_df_gate_, DF_BLOCK_SIZE, false, false);
             matmul(lw.wup, d_df_c2_, d_df_up_, DF_BLOCK_SIZE, false, false);
+            prof_mark(PS_DF_GU);
             k_silu_mul<<<(DF_BLOCK_SIZE * DF_INTERMEDIATE + 255) / 256, 256, 0, stream_>>>(
                 d_df_act_, d_df_gate_, d_df_up_, DF_BLOCK_SIZE * DF_INTERMEDIATE);
+            prof_mark(PS_DF_ACT);
             matmul(lw.wdown, d_df_act_, d_df_dn_, DF_BLOCK_SIZE, false, false);
             k_dflash_grouped_conv<<<DF_BLOCK_SIZE, 256, 0, stream_>>>(
                 d_df_dn_, d_df_mc_, lw.fconv_base, d_df_c1b_, DF_BLOCK_SIZE, 1);
             k_add_bf16_inplace<<<(DF_BLOCK_SIZE * DF_HIDDEN_SIZE + 255) / 256, 256, 0, stream_>>>(
                 d_df_x_, d_df_c1b_, DF_BLOCK_SIZE * DF_HIDDEN_SIZE);
+            prof_mark(PS_DF_DOWN);
         }
         k_rmsnorm<true, false><<<DF_BLOCK_SIZE, 256, 0, stream_>>>(
             d_df_x_, dw_.output_norm, d_df_xn_, DF_BLOCK_SIZE, DF_HIDDEN_SIZE, DF_RMS_NORM_EPS);
+        prof_mark(PS_DF_FNORM);
         matmul(mw_.output, d_df_xn_, d_df_logits_, DF_BLOCK_SIZE, true, false);
+        prof_mark(PS_DF_LMH);
         k_topk16_rows<<<DF_PREDICT_SLOTS, 256, 0, stream_>>>(
             d_df_logits_ + VOCAB_SIZE, d_df_vals_, d_df_ids_, DF_PREDICT_SLOTS, VOCAB_SIZE);
+        prof_mark(PS_DF_TOPK);
         matmul(dw_.sel_hidden, d_df_xn_, d_df_hproj_, DF_BLOCK_SIZE, false, false);
         k_dflash_selector_greedy<<<1, 512, 0, stream_>>>(
             d_anchor_, d_df_ids_, d_df_vals_, d_df_hproj_,
             dw_.sel_pred_cb, dw_.sel_succ_cb, d_draft_block_);
+        prof_mark(PS_DF_SEL);
     }
 
     void dflash_commit_body(int n_tok, const __nv_bfloat16* taps_src, bool allow_tc) {
         matmul(dw_.fc, taps_src, d_df_ctx_h_, n_tok, false, allow_tc);
+        prof_mark(PS_CM_FC);
         k_rmsnorm<true, false><<<n_tok, 256, 0, stream_>>>(
             d_df_ctx_h_, dw_.enc_output_norm, d_df_ctx_h_, n_tok, DF_HIDDEN_SIZE, DF_RMS_NORM_EPS);
         for (int l = 0; l < DF_NUM_LAYERS; ++l) {
@@ -1105,6 +1376,7 @@ private:
             k_dflash_store_ctx_ring<<<n_tok, 256, 0, stream_>>>(
                 d_df_kctx_, d_df_vctx_, df_k_cache_layer(l), df_v_cache_layer(l), d_commit_pos_, 0, n_tok);
         }
+        prof_mark(PS_CM_KV);
     }
 
     // ======================= prefill / graph launches =======================
@@ -1281,6 +1553,7 @@ int main(int argc, char** argv) {
     int max_new = 128;
     int max_verify_T = 128;
     int pl_boost_ctx = 17, pl_boost_avail = 256;
+    int profile_reps = 0;
     bool quiet = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -1298,6 +1571,7 @@ int main(int argc, char** argv) {
         else if (a == "--pl-boost-ctx") pl_boost_ctx = std::stoi(next());
         else if (a == "--pl-boost-avail") pl_boost_avail = std::stoi(next());
         else if (a == "--dump-logits") dump_logits = next();
+        else if (a == "--profile") profile_reps = std::stoi(next());
         else if (a == "--quiet") quiet = true;
         else if (a == "--help" || a == "-h") {
             printf("Usage: glimmer_fast_iq --model MUSE.gguf [--dflash DFLASH.gguf] [--mode nospec|dflash2|hybrid|hybrid-both]\n"
@@ -1330,6 +1604,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     auto stop_ids = parse_ids_csv(stop_str);
+    if (profile_reps > 0) {
+        eng.run_profile(profile_reps);
+        return 0;
+    }
     std::vector<std::vector<int64_t>> prompts;
     if (!ids_file.empty()) prompts = load_ids_file(ids_file);
     else prompts.push_back(parse_ids_csv(ids_str));
