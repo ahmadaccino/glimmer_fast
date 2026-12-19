@@ -1,0 +1,10 @@
+build/
+glimmer_fast_iq
+*.o
+*.out
+*.log
+bench/*.json
+bench/*.log
+__pycache__/
+*.pyc
+.DS_Store
